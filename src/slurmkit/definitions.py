@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from slurmkit.collections import Collection as TrackedCollection
-from slurmkit.collections import CollectionManager, normalize_collection_id
+from slurmkit.collections import CollectionManager, attempt_is_stale, normalize_collection_id
 from slurmkit.config import JOB_LOGS_SUBDIR, JOB_SCRIPTS_SUBDIR, Config
 from slurmkit.define import Collection, Run, params_hash
 from slurmkit.slurm import classify_state
@@ -283,10 +283,12 @@ class DefinitionPlan:
     new_runs: List[Run] = field(default_factory=list)
     done_runs: List[Run] = field(default_factory=list)  # new but already done on disk
     changed_runs: List[Run] = field(default_factory=list)
+    stale_runs: List[Run] = field(default_factory=list)  # tracked, but the last attempt ran with other params
     tracked: List[Run] = field(default_factory=list)
     removed: List[str] = field(default_factory=list)
     tracked_states: Dict[str, int] = field(default_factory=dict)
     clashes: Dict[str, str] = field(default_factory=dict)  # script path -> other collection
+    warnings: List[str] = field(default_factory=list)
 
 
 def find_script_owners(
@@ -349,9 +351,12 @@ def plan_definition(
         stored_hash = job.get("params_hash") or params_hash(job.get("parameters") or {})
         if stored_hash != params_hash(run.params):
             plan.changed_runs.append(run)
+        elif attempt_is_stale(job):
+            plan.stale_runs.append(run)
         latest = job["attempts"][-1]
         category = "not_submitted" if not latest.get("job_id") else classify_state(latest.get("state"))
         plan.tracked_states[category] = plan.tracked_states.get(category, 0) + 1
+    plan.warnings.extend(definition.command_warnings())
     for run in plan.new_runs + plan.done_runs + plan.changed_runs:
         try:
             generator.render_script(dict(run.params), run.id, run=run)
@@ -482,8 +487,10 @@ def format_plan_lines(plan: DefinitionPlan) -> Dict[str, Any]:
         "tracked_states": {key: plan.tracked_states.get(key, 0) for key in order if plan.tracked_states.get(key)},
         "tracked_summary": " · ".join(tracked_parts),
         "changed": [run.id for run in plan.changed_runs],
+        "stale": [run.id for run in plan.stale_runs],
         "removed": list(plan.removed),
         "clashes": dict(plan.clashes),
+        "warnings": list(plan.warnings),
         "scripts_dir": _relative(plan.generator.scripts_dir, plan.generator.project_root),
     }
 

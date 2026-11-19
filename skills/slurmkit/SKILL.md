@@ -82,7 +82,7 @@ Anywhere a collection NAME is expected, the path to its `collection.py` also wor
 
 ### 3) Plan and submit
 
-1. `slurmkit plan experiments/X/collection.py` and check the counts: `new` will be submitted, `done` skipped, `tracked` left alone, `changed` needs `generate --update`, `removed` is kept and not cancelled.
+1. `slurmkit plan experiments/X/collection.py` and check the counts: `new` will be submitted, `done` skipped, `tracked` left alone, `changed` needs `generate --update`, `stale` runs ran with older params (`resubmit NAME --filter stale -y`), `removed` is kept and not cancelled. Read any `warning` lines (unknown `{placeholders}`).
 2. Inspect one generated script before a large submission: `slurmkit generate ... -y`, then read a file in `.jobs/<name>/job_scripts/`.
 3. `slurmkit --nointeractive submit experiments/X/collection.py -y`. Job IDs are saved as they are submitted; if it is interrupted, re-run the same command to submit the rest.
 4. To add runs later, edit the file and run `plan` / `submit` again. For a new version of an experiment, use a new name (`lr-sweep/v2`) instead of editing a finished collection.

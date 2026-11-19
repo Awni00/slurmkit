@@ -148,7 +148,7 @@ def test_resubmit_invalid_filter_errors_with_allowed_values(monkeypatch, tmp_pat
     assert result.exit_code != 0
     assert "Invalid value for --filter" in output
     assert "'nonsense'" in output
-    assert "out_of_memory, oom, all" in output
+    assert "out_of_memory, oom, stale, all" in output
 
 
 def test_resubmit_filter_preempted_selects_only_preempted(monkeypatch, tmp_path):

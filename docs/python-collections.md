@@ -82,7 +82,7 @@ SLURM arguments are merged in this order (later wins): config `slurm_defaults`, 
 - **String**: a shell command with placeholders, without flags: `"python train.py lr={lr} seed={seed}"`.
 - **Callable**: `f(run)` returning a list or a string.
 
-Placeholders are `{run_id}`, `{collection}`, `{results_dir}` and `{<param>}`. Only those exact names are replaced; any other braces pass through unchanged, so `${HOME}`, `awk '{print $1}'` and inline JSON work as written. These three names are reserved and cannot be used as param names. `slurmkit plan` renders every new or changed script, so a template or command error shows up before anything is written.
+Placeholders are `{run_id}`, `{collection}`, `{results_dir}` and `{<param>}`, optionally with a format spec (`{lr:.3f}`). Only those names are replaced; any other braces pass through unchanged, so `${HOME}`, `awk '{print $1}'` and inline JSON work as written, and `${...}` is never touched (even `${seed}`). Write `{{name}}` for a literal `{name}`. The three built-in names are reserved and cannot be used as param names. `slurmkit plan` renders every new or changed script, so a template or command error shows up before anything is written, and warns about `{names}` that match nothing (usually typos).
 
 ### The generated job script
 
@@ -126,7 +126,7 @@ Next: slurmkit submit experiments/lr-sweep/collection.py
 - **new**: runs not tracked yet. `generate` writes their scripts; `submit` also submits them.
 - **done**: new runs whose `done_when` file already exists (for example, run earlier by hand). Skipped unless `--include-done`.
 - **tracked**: runs already in the collection, with their latest state. `submit` never resubmits these; use `slurmkit resubmit <collection> --filter failed`.
-- **changed**: tracked runs whose params differ from the file. `generate --update` makes the job follow the file. A run that was never submitted gets a new script. For a submitted run, its past attempts keep their scripts and the params they ran with; resubmit it (`slurmkit resubmit <collection> --filter <state>`) to run the new params. `plan` compares params only, not `slurm=` or `command=` changes; resubmissions always use the current file.
+- **changed**: tracked runs whose params differ from the file. `generate --update` makes the job follow the file. A run that was never submitted gets a new script. For a submitted run, its past attempts keep their scripts and the params they ran with; `plan` then lists it as **stale**, and `slurmkit resubmit <collection> --filter stale` runs it with the new params. `plan` compares params only, not `slurm=` or `command=` changes; resubmissions always use the current file.
 - **removed**: tracked runs no longer in the file. They are kept and not cancelled.
 
 `submit collection.py` asks for confirmation (skip it with `-y`), and `--dry-run` shows what it would do.

@@ -323,3 +323,57 @@ def test_plan_reports_render_errors_before_writing(tmp_path):
     ))
     with pytest.raises((DefinitionError, ValueError), match="typo"):
         plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path))
+
+
+def test_runs_that_ran_with_old_params_are_reported_stale_and_resubmittable(tmp_path):
+    from slurmkit.workflows.jobs import plan_resubmit_collection
+
+    config, manager = _project(tmp_path)
+    path = _write_definition(tmp_path, lrs=(0.1,), seeds=2)
+    execute_definition_sync(
+        config=config, manager=manager,
+        plan=plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path)),
+    )
+    with manager.transaction("sweep/v1") as tracked:
+        for job in tracked.jobs:
+            job["attempts"][0].update(job_id="5", state="COMPLETED", completed_at="2026-01-01T00:00:00")
+            job["attempts"][0]["raw_state"] = {"resolution": {"rule": "batch_completed_exit_zero"}}
+
+    path.write_text(path.read_text().replace('{"lr": lr, "seed": s}', '{"lr": lr, "seed": s, "epochs": 5}'))
+    definition = load_definition(path, project_root=tmp_path)
+    execute_definition_sync(
+        config=config, manager=manager, update=True,
+        plan=plan_definition(config=config, manager=manager, definition=definition),
+    )
+
+    plan = plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path))
+    assert plan.changed_runs == []
+    assert [run.id for run in plan.stale_runs] == ["lr0.1_s0", "lr0.1_s1"]
+
+    resubmit = plan_resubmit_collection(
+        config=config, collection=manager.load("sweep/v1"), filter_name="stale", template=None,
+        extra_params=None, extra_params_file=None, extra_params_function="get_extra_params",
+        select_file=None, select_function="should_resubmit", submission_group=None, regenerate=None,
+    )
+    assert [item["job_name"] for item in resubmit.items] == ["lr0.1_s0", "lr0.1_s1"]
+    assert resubmit.items[0]["effective_params"]["epochs"] == 5
+
+
+def test_placeholder_edge_cases():
+    run = Run("a", {"seed": 3, "lr": 0.1})
+    definition = Collection(
+        name="s",
+        command="echo ${seed} {lr:.3f} {{lr}} {sed} {run_id!r} ${results_dir}",
+        runs=[run],
+    )
+    assert definition.command_for(run) == "echo ${seed} 0.100 {lr} {sed} 'a' ${results_dir}"
+    warnings = definition.command_warnings()
+    assert len(warnings) == 1 and "{sed}" in warnings[0]
+
+
+def test_plan_surfaces_command_warnings(tmp_path):
+    config, manager = _project(tmp_path)
+    path = _write_definition(tmp_path, lrs=(0.1,), seeds=1)
+    path.write_text(path.read_text().replace('command=["python", "train.py"]', 'command=["python", "train.py", "--n", "{epocs}"]'))
+    plan = plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path))
+    assert any("{epocs}" in warning for warning in plan.warnings)

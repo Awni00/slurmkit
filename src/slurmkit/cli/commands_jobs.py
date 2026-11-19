@@ -143,9 +143,8 @@ def register(app: typer.Typer) -> None:
                 typer.echo(
                     f"{len(ids)} updated run(s) were already submitted ({', '.join(ids[:4])}"
                     f"{', ...' if len(ids) > 4 else ''}); their past attempts keep the parameters they "
-                    "ran with. To run the new parameters, resubmit them "
-                    f"(`slurmkit resubmit {plan.collection_name} --filter <state>`; scripts are "
-                    "regenerated from the file).",
+                    "ran with. To run the new parameters: "
+                    f"`slurmkit resubmit {plan.collection_name} --filter stale`.",
                     err=True,
                 )
             raise typer.Exit(0)
@@ -489,11 +488,15 @@ def _print_definition_plan(plan: DefinitionPlan, *, show_next: bool = False) -> 
     if info["done"]:
         typer.echo(f"  {len(info['done']):>4} done       {_ids(info['done'])} (done_when satisfied; skipped)")
     typer.echo(f"  {info['tracked']:>4} tracked    {info['tracked_summary'] or '-'}")
+    if info["stale"]:
+        typer.echo(f"  {len(info['stale']):>4} stale      {_ids(info['stale'])} (ran with older params; resubmit --filter stale)")
     if info["changed"]:
         typer.echo(f"  {len(info['changed']):>4} changed    {_ids(info['changed'])} (params differ from the file; apply with generate --update)")
     if info["removed"]:
         typer.echo(f"  {len(info['removed']):>4} removed    {_ids(info['removed'])} (no longer defined; kept in history)")
     typer.echo(f"  scripts    {info['scripts_dir']}")
+    for warning in info["warnings"]:
+        typer.secho(f"  warning    {warning}", fg="yellow", err=True)
     if info["clashes"]:
         owners = ", ".join(sorted(set(info["clashes"].values())))
         typer.secho(

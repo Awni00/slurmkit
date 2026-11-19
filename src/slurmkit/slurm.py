@@ -811,14 +811,26 @@ def resolve_job_output_path(
 def _ensure_log_dirs(script_path: Path, cwd: Path) -> None:
     """Create the folders of #SBATCH --output/--error: SLURM does not, and a job
     whose log folder is missing fails at start without writing anything."""
+    chdir = _extract_output_directive(script_path, long="--chdir", short="-D")
+    base = cwd
+    if chdir and "%" not in chdir:
+        base = Path(chdir).expanduser()
+        base = base if base.is_absolute() else cwd / base
+    job_name = _extract_output_directive(script_path, long="--job-name", short="-J") or script_path.stem
     for long, short in (("--output", "-o"), ("--error", "-e")):
         value = _extract_output_directive(script_path, long=long, short=short)
         if not value:
             continue
-        parent = Path(value).expanduser().parent
-        if "%" in str(parent) or str(parent) in ("", "."):
+        parent_text = str(Path(value).expanduser().parent)
+        if "%" in parent_text:
+            # Expand what is known before submission (%x, %u); job-id tokens are not.
+            parent_text = _expand_slurm_filename_tokens(parent_text, job_id="", job_name=job_name) or ""
+            if not parent_text or any(token in str(Path(value).parent) for token in ("%j", "%A", "%a", "%J")):
+                continue
+        if parent_text in ("", "."):
             continue
-        target = parent if parent.is_absolute() else cwd / parent
+        parent = Path(parent_text)
+        target = parent if parent.is_absolute() else base / parent
         try:
             target.mkdir(parents=True, exist_ok=True)
         except OSError:

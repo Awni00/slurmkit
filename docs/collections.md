@@ -35,7 +35,7 @@ A newly submitted attempt is recorded as `PENDING`. If `sacct` answers but has n
 
 ## Refreshing from SLURM
 
-`status`, `collections show` and `collections analyze` refresh states from `sacct` before printing. Attempts whose final state SLURM has already confirmed are not queried again, except `PREEMPTED` and `NODE_FAIL`, which SLURM may requeue. An outcome recorded by a job's own notify trap counts as provisional: `sacct` can refine it (e.g. `FAILED` to `TIMEOUT`) but never moves it back to running. If SLURM cannot be reached (no `sacct`, a timeout, an error), they print one warning and show the saved states:
+`status`, `collections show` and `collections analyze` refresh states from `sacct` before printing. Attempts whose final state SLURM has already confirmed are not queried again, except `PREEMPTED` and `NODE_FAIL`, which SLURM may requeue (they are re-checked for up to 7 days). An outcome recorded by a job's own notify trap counts as provisional: `sacct` can refine it (e.g. `FAILED` to `TIMEOUT`), and if the job was requeued (pending again, or running a run that started after the trap) the state follows `sacct` again. If SLURM cannot be reached (no `sacct`, a timeout, an error), they print one warning and show the saved states:
 
 ```text
 Warning: Could not refresh from SLURM: 'sacct' not found. Is SLURM installed and on PATH? Showing states saved 3m ago.
@@ -131,7 +131,7 @@ slurmkit collections export lr-sweep/v1 -o runs.csv
 
 ## Concurrency
 
-Several slurmkit processes can work on the same collection at once (for example `notify` calls from finishing jobs while you run `status`). Every read-modify-write of a collection holds a per-collection lock under `.slurmkit/locks/collections/`, and files are replaced atomically. `submit` and `resubmit` append each job ID to a journal under `.slurmkit/journal/` (flushed to disk) as soon as `sbatch` returns it, and update the collection file in small batches. If the process is interrupted or killed, the next slurmkit command reads the journal, so no submitted job is lost or submitted twice.
+Several slurmkit processes can work on the same collection at once (for example `notify` calls from finishing jobs while you run `status`). Every read-modify-write of a collection holds a per-collection lock under `.slurmkit/locks/collections/`, and files are replaced atomically. `submit` and `resubmit` append each job ID to their own journal file under `.slurmkit/journal/<collection>/` (flushed to disk, and locked while the process runs) as soon as `sbatch` returns it, and update the collection file in small batches. If the process is interrupted or killed, the next slurmkit command reads the journal, so no submitted job is lost or submitted twice; a journal is removed once its entries are saved and its writer has exited. If the journal cannot be written (e.g. a full disk), slurmkit warns and keeps the IDs in memory until the next save. `collections delete` removes the collection's journals too.
 
 ## File format
 

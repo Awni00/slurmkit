@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from slurmkit.collections import (
+    attempt_is_stale,
     refresh_collection,
     Collection,
     CollectionManager,
@@ -48,6 +50,7 @@ RESUBMIT_FILTER_VALUES: Tuple[str, ...] = (
     "node_fail",
     "out_of_memory",
     "oom",
+    "stale",
     "all",
 )
 _RESUBMIT_FILTER_VALUE_SET = set(RESUBMIT_FILTER_VALUES)
@@ -91,6 +94,10 @@ def normalize_resubmit_filter_name(filter_name: str) -> str:
 def _row_matches_resubmit_filter(row: Dict[str, Any], normalized_filter: str) -> bool:
     if normalized_filter == "all":
         return True
+
+    if normalized_filter == "stale":
+        # Ran with parameters the collection no longer has (after generate --update).
+        return attempt_is_stale(row["job"])
 
     effective_state = str(row.get("effective_state") or JOB_STATE_UNKNOWN).strip().lower()
     if normalized_filter in _RESUBMIT_CANONICAL_FILTERS:
@@ -347,6 +354,8 @@ class _SubmissionRecorder:
         self.flush_seconds = flush_seconds
         self._pending: List[Dict[str, Any]] = []
         self._last_flush = time.monotonic()
+        self._journal = manager.journal_writer(collection.name)
+        self._warned = False
 
     def record(self, entry: Dict[str, Any]) -> None:
         entry = {
@@ -355,7 +364,15 @@ class _SubmissionRecorder:
             "cluster": current_cluster_name(),
             **entry,
         }
-        self.manager.journal_append(self.collection.name, entry)
+        if not self._journal.append(entry) and not self._warned:
+            # Still recorded in memory and saved at the next flush; only a hard
+            # kill before then could lose it.
+            print(
+                f"Warning: could not write the submission journal ({self._journal.error}); "
+                "job IDs are kept in memory and saved every few seconds.",
+                file=sys.stderr,
+            )
+            self._warned = True
         self.collection.apply_submission(entry)  # keep the in-memory copy current for callers
         self._pending.append(entry)
         if time.monotonic() - self._last_flush >= self.flush_seconds:
@@ -365,11 +382,22 @@ class _SubmissionRecorder:
         if not self._pending:
             return
         pending, self._pending = self._pending, []
-        with self.manager.transaction(self.collection.name, create=True) as fresh:
-            for entry in pending:
-                fresh.apply_submission(entry)
-        self.manager.journal_discard(self.collection.name)
+        try:
+            with self.manager.transaction(self.collection.name, create=True) as fresh:
+                for entry in pending:
+                    fresh.apply_submission(entry)
+        except BaseException:
+            self._pending = pending + self._pending  # still in the journal; keep for a retry
+            raise
+        self._journal.clear()
         self._last_flush = time.monotonic()
+
+    def close(self) -> None:
+        """Flush, then remove the journal. If saving fails it stays for the next command to replay."""
+        try:
+            self.flush()
+        finally:
+            self._journal.close(remove=not self._pending)
 
 
 def execute_submit_collection(
@@ -417,7 +445,7 @@ def execute_submit_collection(
             if delay > 0 and index < len(plan.items) - 1 and not dry_run:
                 time.sleep(delay)
     finally:
-        recorder.flush()
+        recorder.close()
 
     return {
         "submitted_count": submitted,
@@ -667,7 +695,7 @@ def execute_resubmit_collection(
     try:
         _resubmit_items(manager, plan, dry_run, results, recorder)
     finally:
-        recorder.flush()
+        recorder.close()
     resubmitted = sum(1 for result in results if result["success"])
     return {
         "resubmitted_count": resubmitted,

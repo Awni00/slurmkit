@@ -38,18 +38,36 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+=-]*$")
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# {name}, {name:spec}, {name!r}, and {{name}} as an escape; never ${...} (shell).
+_PLACEHOLDER_RE = re.compile(
+    r"(?<!\$)\{\{(?P<escaped>[A-Za-z_][A-Za-z0-9_]*)\}\}"
+    r"|(?<!\$)\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P<conversion>![rsa])?(?P<spec>:[^{}]*)?\}"
+)
 RESERVED_PLACEHOLDERS = ("run_id", "collection", "results_dir")
 
 
 def fill_placeholders(text: str, values: Mapping[str, Any]) -> str:
-    """Replace ``{name}`` for names in ``values``; leave every other brace alone.
+    """Replace ``{name}`` (or ``{name:spec}``) for names in ``values``; leave every other brace alone.
 
-    Shell ``${HOME}``, awk ``{print $1}`` and inline JSON pass through untouched.
+    Shell ``${HOME}`` and ``${name}``, awk ``{print $1}`` and inline JSON pass
+    through untouched. ``{{name}}`` gives a literal ``{name}``.
     """
-    return _PLACEHOLDER_RE.sub(
-        lambda match: str(values[match.group(1)]) if match.group(1) in values else match.group(0),
-        text,
+
+    def _sub(match: "re.Match[str]") -> str:
+        if match.group("escaped"):
+            return "{" + match.group("escaped") + "}"
+        name = match.group("name")
+        if name not in values:
+            return match.group(0)
+        return ("{0" + (match.group("conversion") or "") + (match.group("spec") or "") + "}").format(values[name])
+
+    return _PLACEHOLDER_RE.sub(_sub, text)
+
+
+def unknown_placeholders(text: str, values: Mapping[str, Any]) -> List[str]:
+    """``{names}`` in ``text`` that are not in ``values`` (likely typos; they are left as written)."""
+    return sorted(
+        {match.group("name") for match in _PLACEHOLDER_RE.finditer(text) if match.group("name") and match.group("name") not in values}
     )
 
 CommandSpec = Union[str, Sequence[str], Callable[["Run"], Union[str, Sequence[str]]]]
@@ -242,10 +260,25 @@ class Collection:
             return None
         values: Dict[str, Any] = dict(run.params)
         values.update(run_id=run.id, collection=self.name)
-        unknown = sorted({name for name in _PLACEHOLDER_RE.findall(self.results) if name not in values})
+        unknown = unknown_placeholders(self.results, values)
         if unknown:
             raise ValueError(f"results={self.results!r} uses unknown placeholder(s) {', '.join(unknown)} for run {run.id!r}")
         return fill_placeholders(self.results, values)
+
+    def command_warnings(self) -> List[str]:
+        """Placeholders in a static command that match no param or built-in name."""
+        if self.command is None or callable(self.command) or not self.runs:
+            return []
+        parts = [self.command] if isinstance(self.command, str) else [str(part) for part in self.command]
+        known = set(RESERVED_PLACEHOLDERS)
+        for run in self.runs:
+            known.update(run.params)
+        unknown = sorted({name for part in parts for name in unknown_placeholders(part, dict.fromkeys(known))})
+        return [
+            f"command uses {{{name}}}, which is not a param or placeholder; it is passed through as written "
+            f"(use ${{...}} for shell variables, {{{{{name}}}}} for a literal)."
+            for name in unknown
+        ]
 
     def command_for(self, run: Run) -> str:
         """Shell command for one run."""

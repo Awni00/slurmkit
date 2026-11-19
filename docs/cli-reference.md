@@ -99,7 +99,7 @@ slurmkit plan SOURCE [--into NAME] [--json]
 
 `SOURCE` is a `collection.py` or a YAML spec. `--into` is required for YAML specs.
 
-For a `collection.py`, runs are grouped as **new** (not tracked yet), **done** (new, but the `done_when` file exists), **tracked** (with their states), **changed** (tracked, but params differ from the file) and **removed** (tracked, no longer in the file). For a YAML spec, `plan` lists the jobs that would be generated and how many are already in the collection.
+For a `collection.py`, runs are grouped as **new** (not tracked yet), **done** (new, but the `done_when` file exists), **tracked** (with their states), **changed** (tracked, but params differ from the file), **stale** (the last attempt ran with older params; `resubmit --filter stale`) and **removed** (tracked, no longer in the file). Warnings about unknown `{placeholders}` are printed too. For a YAML spec, `plan` lists the jobs that would be generated and how many are already in the collection.
 
 ```bash
 slurmkit plan experiments/lr-sweep/collection.py
@@ -165,7 +165,7 @@ slurmkit resubmit [COLLECTION] [--filter STATE] [--job-id ID] [--extra-params K=
 
 | Option | Description |
 |---|---|
-| `--filter STATE` | `failed` (default), `pending`, `running`, `completed`, `unknown`, `preempted`, `timeout`, `cancelled`, `node_fail`, `out_of_memory` / `oom`, or `all` |
+| `--filter STATE` | `failed` (default), `pending`, `running`, `completed`, `unknown`, `preempted`, `timeout`, `cancelled`, `node_fail`, `out_of_memory` / `oom`, `stale` (ran with params the collection no longer has, after `generate --update`), or `all` |
 | `--job-id ID` | Resubmit the job that has this tracked SLURM job ID |
 | `--extra-params K=V,...` | Extra parameters for the regenerated scripts (appended as flags for Python collections) |
 | `--extra-params-file FILE` | Python file with `get_extra_params(context) -> dict` (`--extra-params-function` to rename) |

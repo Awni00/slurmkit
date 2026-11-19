@@ -790,7 +790,11 @@ class NotificationService:
         if match is None or trigger_exit_code is None:
             return False
         attempt = match[1]
-        if classify_state(attempt.get("state")) in _TERMINAL:
+        raw = attempt.get("raw_state") if isinstance(attempt.get("raw_state"), dict) else {}
+        provisional = (raw.get("resolution") or {}).get("rule") == "trigger_exit_code"
+        # A provisional outcome from an earlier run of this job (before a requeue)
+        # is replaced by the newer trap's; one confirmed by SLURM is kept.
+        if classify_state(attempt.get("state")) in _TERMINAL and not provisional:
             return False
         attempt["state"] = "COMPLETED" if int(trigger_exit_code) == 0 else "FAILED"
         attempt["completed_at"] = now_iso()

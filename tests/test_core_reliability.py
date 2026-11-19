@@ -269,7 +269,9 @@ def test_stale_done_marker_written_before_submission_is_ignored(monkeypatch, tmp
 def test_requeueable_and_provisional_states_are_queried_again(monkeypatch, tmp_path):
     _manager(tmp_path)
     collection = Collection("x")
-    preempted = collection.add_job("preempted", job_id="1", state="PREEMPTED", completed_at="2026-01-01T00:00:00")
+    from slurmkit.utils.time import now_iso
+
+    preempted = collection.add_job("preempted", job_id="1", state="PREEMPTED", completed_at=now_iso())
     preempted["attempts"][0]["raw_state"] = {"resolution": {"rule": "batch_cancelled_parent_preempted"}}
     settled = collection.add_job("settled", job_id="2", state="COMPLETED", completed_at="2026-01-01T00:00:00")
     settled["attempts"][0]["raw_state"] = {"resolution": {"rule": "batch_completed_exit_zero"}}
@@ -335,4 +337,66 @@ def test_job_ids_survive_sigkill_during_submit(tmp_path):
     with manager.transaction("exp"):
         pass
     assert manager._journal_glob("exp") == []
+    assert not any(manager.journal_dir.rglob("*.jsonl"))
     assert manager.load("exp").get_job("b")["attempts"][0]["state"] == "PENDING"
+
+
+
+def _refresh_with(monkeypatch, collection, answers):
+    monkeypatch.setattr("slurmkit.collections.current_cluster_name", lambda: None)
+    monkeypatch.setattr("slurmkit.collections.get_canonical_sacct_states", lambda ids: answers)
+    collection.refresh_states()
+
+
+def test_requeued_job_after_its_trap_ran_follows_sacct_again(monkeypatch, tmp_path):
+    """Preempted with requeue: the trap recorded FAILED, then SLURM ran the job again."""
+    _manager(tmp_path)
+    collection = Collection("x")
+    job = collection.add_job("a", job_id="1", state="FAILED", started_at="2026-11-19T10:00:00", completed_at="2026-11-19T11:00:00")
+    attempt = job["attempts"][0]
+    attempt["raw_state"] = {"resolution": {"rule": "trigger_exit_code"}}
+
+    # Same run still finishing: sacct lags behind the trap -> keep the trap's outcome.
+    _refresh_with(monkeypatch, collection, {"1": {"state": "RUNNING", "start": "2026-11-19T10:00:00", "end": None, "raw_state": {"resolution": {"rule": "live"}}}})
+    assert attempt["state"] == "FAILED"
+
+    # Requeued: pending again -> follow sacct, and the old end time goes away.
+    _refresh_with(monkeypatch, collection, {"1": {"state": "PENDING", "start": None, "end": None, "raw_state": {"resolution": {"rule": "queue"}}}})
+    assert attempt["state"] == "PENDING" and attempt["completed_at"] is None
+
+
+def test_requeued_run_that_started_after_the_trap_is_running(monkeypatch, tmp_path):
+    _manager(tmp_path)
+    collection = Collection("x")
+    job = collection.add_job("a", job_id="1", state="FAILED", started_at="2026-11-19T10:00:00", completed_at="2026-11-19T11:00:00")
+    attempt = job["attempts"][0]
+    attempt["raw_state"] = {"resolution": {"rule": "trigger_exit_code"}}
+    _refresh_with(monkeypatch, collection, {"1": {"state": "RUNNING", "start": "2026-11-19T11:05:00", "end": None, "raw_state": {"resolution": {"rule": "live"}}}})
+    assert attempt["state"] == "RUNNING" and attempt["completed_at"] is None
+
+
+def test_second_trap_after_requeue_replaces_the_first(tmp_path):
+    from slurmkit.notifications import NotificationService
+
+    collection = Collection("x")
+    job = collection.add_job("a", job_id="1", state="FAILED", completed_at="2026-11-19T11:00:00")
+    job["attempts"][0]["raw_state"] = {"resolution": {"rule": "trigger_exit_code"}}
+    assert NotificationService.apply_trigger_state(collection, "1", 0)
+    assert job["attempts"][0]["state"] == "COMPLETED"
+
+    confirmed = collection.add_job("b", job_id="2", state="TIMEOUT", completed_at="2026-11-19T11:00:00")
+    confirmed["attempts"][0]["raw_state"] = {"resolution": {"rule": "batch_cancelled_parent_timeout"}}
+    assert not NotificationService.apply_trigger_state(collection, "2", 0)
+    assert confirmed["attempts"][0]["state"] == "TIMEOUT"
+
+
+def test_old_preempted_jobs_eventually_settle(monkeypatch, tmp_path):
+    _manager(tmp_path)
+    collection = Collection("x")
+    job = collection.add_job("a", job_id="1", state="PREEMPTED", completed_at="2026-01-01T00:00:00")
+    job["attempts"][0]["raw_state"] = {"resolution": {"rule": "batch_cancelled_parent_preempted"}}
+    queried = []
+    monkeypatch.setattr("slurmkit.collections.current_cluster_name", lambda: None)
+    monkeypatch.setattr("slurmkit.collections.get_canonical_sacct_states", lambda ids: queried.append(ids) or {})
+    collection.refresh_states()
+    assert queried == []

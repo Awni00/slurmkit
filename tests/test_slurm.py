@@ -437,3 +437,19 @@ def test_submit_creates_missing_log_directories(monkeypatch, tmp_path):
     assert ok and job_id == "42"
     assert (tmp_path / "logs" / "run").is_dir()
     assert (tmp_path / "errs").is_dir()
+
+
+def test_log_dirs_respect_chdir_and_job_name_token(monkeypatch, tmp_path):
+    from slurmkit import slurm
+
+    workdir = tmp_path / "work"
+    script = tmp_path / "job.job"
+    script.write_text(
+        f"#!/bin/bash\n#SBATCH --job-name=train\n#SBATCH --chdir={workdir}\n"
+        "#SBATCH --output=logs/%x/%j.out\n#SBATCH --error=per_job/%j/err.txt\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(slurm, "run_command", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="Submitted batch job 7", stderr=""))
+    slurm.submit_job(script, cwd=tmp_path)
+    assert (workdir / "logs" / "train").is_dir()
+    assert not (workdir / "per_job").exists()  # depends on the job id: cannot be created ahead
