@@ -43,6 +43,12 @@ def resolve_collection_name(
     structured_output: bool = False,
 ) -> str:
     if collection:
+        if str(collection).endswith(".py"):
+            # A collection.py file stands in for the collection it defines.
+            from slurmkit.definitions import load_definition
+
+            definition = load_definition(collection, project_root=manager.config.project_root)
+            return manager.normalize_name(definition.name)
         try:
             return manager.normalize_name(collection)
         except ValueError as exc:

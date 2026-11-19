@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import sys
-from typing import Optional
+from typing import Iterator, Optional
 
 import typer
 
@@ -24,10 +25,6 @@ class CLIState:
     @property
     def interactive_enabled(self) -> bool:
         return bool(self.config.get("ui.interactive", True))
-
-    @property
-    def show_banner(self) -> bool:
-        return bool(self.config.get("ui.show_banner", True))
 
 
 def supports_interaction() -> bool:
@@ -84,3 +81,28 @@ def exit_with_error(message: str, code: int = 2) -> None:
     """Print an error and terminate with the provided exit code."""
     typer.echo(f"Error: {message}", err=True)
     raise typer.Exit(code)
+
+
+@contextmanager
+def activity(state: CLIState, message: str) -> Iterator[None]:
+    """Show a short-lived progress note on stderr while slow work runs.
+
+    Only shown when stderr is a terminal, so logs, pipes and --json output stay clean.
+    """
+    stream = sys.stderr
+    if not getattr(stream, "isatty", lambda: False)():
+        yield
+        return
+    if (state.ui or str(state.config.get("ui.mode", "plain"))).lower() in {"rich", "auto"}:
+        from rich.console import Console
+
+        with Console(stderr=True).status(message, spinner="dots"):
+            yield
+        return
+    stream.write(f"{message}\r")
+    stream.flush()
+    try:
+        yield
+    finally:
+        stream.write("\r\033[K")
+        stream.flush()

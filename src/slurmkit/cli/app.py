@@ -16,12 +16,13 @@ from .commands_maintenance import register as register_maintenance
 from .commands_notify import register as register_notify
 from .prompts import CommandPaletteEntry, CommandPaletteSection, canceled, choose_command
 from .runtime import build_state, can_prompt
+from .validation import UI_MODES, choice
 
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=False,
-    help="CLI tools for managing and generating SLURM jobs.",
+    help="Generate, submit and track SLURM experiments as collections of jobs.",
 )
 
 register_config(app)
@@ -46,6 +47,7 @@ def _command_sections() -> list[CommandPaletteSection]:
                 CommandPaletteEntry("install_skill", "install-skill", "Install the slurmkit skill"),
                 CommandPaletteEntry("config_show", "config show", "Show resolved config"),
                 CommandPaletteEntry("config_wizard", "config wizard", "Edit config in a guided wizard"),
+                CommandPaletteEntry("config_edit", "config edit", "Open the config file in $EDITOR"),
                 CommandPaletteEntry("migrate", "migrate", "Migrate local config and collections"),
             ],
         ),
@@ -90,36 +92,21 @@ def _command_sections() -> list[CommandPaletteSection]:
 
 
 def _home_impl(ctx: typer.Context) -> int:
-    selected = choose_command(_command_sections())
+    sections = _command_sections()
+    selected = choose_command(sections)
     if selected is None:
-        return canceled()
+        canceled()
+        return 0  # leaving a menu is not an error
 
-    command_args = {
-        "init": ["init"],
-        "install_skill": ["install-skill"],
-        "config_show": ["config", "show"],
-        "config_wizard": ["config", "wizard"],
-        "migrate": ["migrate"],
-        "spec_template": ["spec-template"],
-        "generate": ["generate"],
-        "submit": ["submit"],
-        "resubmit": ["resubmit"],
-        "status": ["status"],
-        "collections_list": ["collections", "list"],
-        "collections_show": ["collections", "show"],
-        "collections_analyze": ["collections", "analyze"],
-        "collections_refresh": ["collections", "refresh"],
-        "collections_cancel": ["collections", "cancel"],
-        "collections_delete": ["collections", "delete"],
-        "notify_job": ["notify", "job"],
-        "notify_test": ["notify", "test"],
-        "notify_collection_final": ["notify", "collection-final"],
-        "sync": ["sync"],
-        "clean_outputs": ["clean", "outputs"],
-        "clean_wandb": ["clean", "wandb"],
-    }
+    # Each palette entry's display name is exactly its argv ("collections list").
+    argv = next(
+        entry.name.split()
+        for section in sections
+        for entry in section.commands
+        if entry.command_id == selected
+    )
     result = app(
-        args=command_args[selected],
+        args=argv,
         prog_name="slurmkit",
         standalone_mode=False,
         obj=ctx.obj,
@@ -131,9 +118,9 @@ def _home_impl(ctx: typer.Context) -> int:
 def main_callback(
     ctx: typer.Context,
     config_path: Optional[Path] = typer.Option(None, "--config", help="Path to a slurmkit config file."),
-    ui: Optional[str] = typer.Option(None, "--ui", help="UI mode: plain, rich, or auto."),
-    nointeractive: bool = typer.Option(False, "--nointeractive", help="Disable interactive prompting."),
-    version: bool = typer.Option(False, "--version", callback=_version_callback, is_eager=True),
+    ui: Optional[str] = typer.Option(None, "--ui", callback=choice(UI_MODES), help="Output style: plain, rich, or auto."),
+    nointeractive: bool = typer.Option(False, "--nointeractive", help="Never prompt; fail instead when input is missing."),
+    version: bool = typer.Option(False, "--version", callback=_version_callback, is_eager=True, help="Show the version and exit."),
 ) -> None:
     del version
     state = build_state(config_path=config_path, ui=ui, nointeractive=nointeractive)

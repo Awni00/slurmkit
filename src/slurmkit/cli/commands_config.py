@@ -33,11 +33,27 @@ def register(app: typer.Typer) -> None:
     def init_command(
         ctx: typer.Context,
         force: bool = typer.Option(False, "--force", help="Overwrite an existing config file."),
+        yes: bool = typer.Option(
+            False,
+            "-y",
+            "--yes",
+            "--defaults",
+            help="Write the default configuration without prompting.",
+        ),
     ) -> None:
+        """Create .slurmkit/config.yaml in the current directory."""
+        from slurmkit.config import init_config
+
         state = get_state(ctx)
-        config_path = state.config.config_path
+        config_path = Path.cwd() / ".slurmkit" / "config.yaml" if state.config_path is None else state.config.config_path
         if config_path.exists() and not force:
-            raise typer.BadParameter(f"Configuration file already exists: {config_path}")
+            raise typer.BadParameter(f"Configuration file already exists: {config_path}. Use --force to overwrite.")
+        if yes or not can_prompt(state):
+            if not yes:
+                typer.echo("No terminal to prompt on; writing default configuration.", err=True)
+            written = init_config(project_root=config_path.parent.parent, overwrite=True)
+            typer.echo(f"Configuration saved to: {written}")
+            raise typer.Exit(0)
         updated = _run_config_wizard(config_path=config_path, current={})
         review = format_review("Config plan", build_config_summary(updated), [])
         print_review(review)
@@ -51,6 +67,7 @@ def register(app: typer.Typer) -> None:
 
 @config_app.command("show")
 def show_command(ctx: typer.Context, json_mode: bool = typer.Option(False, "--json", help="Emit JSON output.")) -> None:
+    """Print the project configuration."""
     state = get_state(ctx)
     current = normalize_config_data(load_config_data(state.config.config_path))
     if json_mode:
@@ -62,6 +79,7 @@ def show_command(ctx: typer.Context, json_mode: bool = typer.Option(False, "--js
 
 @config_app.command("edit")
 def edit_command(ctx: typer.Context) -> None:
+    """Open the config file in $EDITOR."""
     state = get_state(ctx)
     open_config_in_editor(state.config.config_path)
     raise typer.Exit(0)
@@ -69,6 +87,7 @@ def edit_command(ctx: typer.Context) -> None:
 
 @config_app.command("wizard")
 def wizard_command(ctx: typer.Context) -> None:
+    """Edit common settings with guided prompts."""
     state = get_state(ctx)
     if not can_prompt(state):
         raise typer.BadParameter("Interactive prompting is not available.")
@@ -178,11 +197,7 @@ def _run_config_wizard(*, config_path: Path, current: Dict[str, Any]) -> Dict[st
         "Enable interactive prompts?",
         default=bool(updated.get("ui", {}).get("interactive", True)),
     )
-    show_banner = prompt_confirm(
-        "Show banner and command picker hints?",
-        default=bool(updated.get("ui", {}).get("show_banner", True)),
-    )
-    if None in {partition, time_limit, memory, ui_mode, interactive_enabled, show_banner}:
+    if None in {partition, time_limit, memory, ui_mode, interactive_enabled}:
         raise typer.Exit(canceled())
 
     routes = updated.get("notifications", {}).get("routes", [])
@@ -208,7 +223,6 @@ def _run_config_wizard(*, config_path: Path, current: Dict[str, Any]) -> Dict[st
     updated.setdefault("ui", {})
     updated["ui"]["mode"] = ui_mode
     updated["ui"]["interactive"] = interactive_enabled
-    updated["ui"]["show_banner"] = show_banner
     updated.setdefault("notifications", {})
     updated["notifications"].setdefault("defaults", DEFAULT_CONFIG["notifications"]["defaults"])
     updated["notifications"].setdefault("collection_final", DEFAULT_CONFIG["notifications"]["collection_final"])

@@ -146,8 +146,8 @@ def test_resubmit_invalid_filter_errors_with_allowed_values(monkeypatch, tmp_pat
 
     output = plain_cli_output(result)
     assert result.exit_code != 0
-    assert "Unsupported --filter value 'nonsense'" in output
     assert "Invalid value for --filter" in output
+    assert "'nonsense'" in output
     assert "out_of_memory, oom, all" in output
 
 

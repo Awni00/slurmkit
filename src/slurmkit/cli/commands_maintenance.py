@@ -26,6 +26,15 @@ from .runtime import can_prompt, get_state
 clean_app = typer.Typer(help="Cleanup helpers for collection outputs and W&B runs.")
 
 
+def _cleanup_defaults(state, threshold: Optional[int], min_age: Optional[int]) -> tuple[int, int]:
+    """Fill unset --threshold/--min-age from the cleanup section of the config."""
+    if threshold is None:
+        threshold = int(state.config.get("cleanup.threshold_seconds", 300))
+    if min_age is None:
+        min_age = int(state.config.get("cleanup.min_age_days", 3))
+    return threshold, min_age
+
+
 def _install_slurmkit_skill_via_npx() -> tuple[bool, str]:
     cmd = ["npx", "skills", "add", "Awni00/slurmkit", "--skill", "slurmkit"]
     cmd_text = " ".join(cmd)
@@ -59,6 +68,7 @@ def register(app: typer.Typer) -> None:
         collection: Optional[list[str]] = typer.Option(None, "--collection", help="Optional collection name filter."),
         push: bool = typer.Option(False, "--push", help="Commit and push the sync file."),
     ) -> None:
+        """Write this cluster's job states to .slurmkit/sync/ (optionally git push)."""
         state = get_state(ctx)
         manager = CollectionManager(config=state.config)
         normalized_collection_names = None
@@ -82,6 +92,7 @@ def register(app: typer.Typer) -> None:
 
     @app.command("migrate")
     def migrate_command(ctx: typer.Context) -> None:
+        """Upgrade local config and collection files to the current schema."""
         state = get_state(ctx)
         result = run_migration(
             project_root=state.config.project_root,
@@ -97,11 +108,11 @@ def register(app: typer.Typer) -> None:
     @app.command("install-skill")
     def install_skill_command(
         ctx: typer.Context,
-        nointeractive: bool = typer.Option(False, "--nointeractive", help="Disable interactive prompts for this command."),
-        yes: bool = typer.Option(False, "--yes", help="Skip confirmation prompt."),
+        yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation prompt."),
     ) -> None:
+        """Install the slurmkit agent skill with `npx skills add`."""
         state = get_state(ctx)
-        if can_prompt(state) and not nointeractive and not yes:
+        if can_prompt(state) and not yes:
             confirmed = prompt_confirm("Install slurmkit skill via npx skills now?", default=True)
             if confirmed is None or not confirmed:
                 raise typer.Exit(canceled())
@@ -118,12 +129,14 @@ def register(app: typer.Typer) -> None:
 def clean_outputs_command(
     ctx: typer.Context,
     collection: Optional[str] = typer.Argument(None, help="Collection name."),
-    threshold: int = typer.Option(300, "--threshold", help="Maximum runtime in seconds to delete."),
-    min_age: int = typer.Option(3, "--min-age", help="Minimum age in days before deleting."),
+    threshold: Optional[int] = typer.Option(None, "--threshold", help="Maximum runtime in seconds to delete (default: cleanup.threshold_seconds)."),
+    min_age: Optional[int] = typer.Option(None, "--min-age", help="Minimum age in days before deleting (default: cleanup.min_age_days)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without deleting files."),
     yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation prompt."),
 ) -> None:
+    """Delete log files of failed jobs that died quickly."""
     state = get_state(ctx)
+    threshold, min_age = _cleanup_defaults(state, threshold, min_age)
     manager = CollectionManager(config=state.config)
     resolved = resolve_collection_name(
         state,
@@ -139,13 +152,18 @@ def clean_outputs_command(
         min_age_days=min_age,
     )
     print_review(plan.review)
-    if not dry_run and not yes and can_prompt(state):
+    if not dry_run and not yes and plan.files:
+        if not can_prompt(state):
+            raise typer.BadParameter("Refusing to delete files without confirmation; pass -y.", param_hint="-y")
         confirmed = prompt_confirm("Delete these tracked output files?", default=False)
         if confirmed is None or not confirmed:
             raise typer.Exit(canceled())
     result = execute_clean_collection_outputs(plan=plan, dry_run=dry_run)
     for error in result["errors"]:
         typer.echo(f"Error deleting {error}", err=True)
+    if dry_run:
+        typer.echo(f"[dry-run] Would delete {len(plan.files)} file(s).")
+        raise typer.Exit(0)
     typer.echo(f"Deleted {result['deleted']}/{len(plan.files)} file(s).")
     raise typer.Exit(1 if result["errors"] else 0)
 
@@ -155,12 +173,14 @@ def clean_wandb_command(
     ctx: typer.Context,
     projects: Optional[list[str]] = typer.Option(None, "--project", help="W&B project name."),
     entity: Optional[str] = typer.Option(None, "--entity", help="W&B entity."),
-    threshold: int = typer.Option(300, "--threshold", help="Maximum runtime in seconds to delete."),
-    min_age: int = typer.Option(3, "--min-age", help="Minimum age in days before deleting."),
+    threshold: Optional[int] = typer.Option(None, "--threshold", help="Maximum runtime in seconds to delete (default: cleanup.threshold_seconds)."),
+    min_age: Optional[int] = typer.Option(None, "--min-age", help="Minimum age in days before deleting (default: cleanup.min_age_days)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without deleting runs."),
     yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation prompt."),
 ) -> None:
+    """Delete short failed W&B runs (requires the wandb package)."""
     state = get_state(ctx)
+    threshold, min_age = _cleanup_defaults(state, threshold, min_age)
     resolved_projects = list(projects or (state.config.get("wandb.default_projects", []) or []))
     if not resolved_projects:
         raise typer.BadParameter("No projects specified. Use --project or set wandb.default_projects in config.")
@@ -173,7 +193,9 @@ def clean_wandb_command(
         dry_run=True if dry_run else False,
     )
     typer.echo(result["table"])
-    if not dry_run and not yes and can_prompt(state):
+    if not dry_run and not yes and result["runs"]:
+        if not can_prompt(state):
+            raise typer.BadParameter("Refusing to delete runs without confirmation; pass -y.", param_hint="-y")
         confirmed = prompt_confirm("Delete these failed W&B runs?", default=False)
         if confirmed is None or not confirmed:
             raise typer.Exit(canceled())
