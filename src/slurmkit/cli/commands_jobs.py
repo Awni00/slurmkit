@@ -138,6 +138,16 @@ def register(app: typer.Typer) -> None:
                 + (f", updated {result['updated']}" if result["updated"] else "")
                 + f" in collection '{plan.collection_name}'."
             )
+            if result.get("already_submitted"):
+                ids = result["already_submitted"]
+                typer.echo(
+                    f"{len(ids)} updated run(s) were already submitted ({', '.join(ids[:4])}"
+                    f"{', ...' if len(ids) > 4 else ''}); their past attempts keep the parameters they "
+                    "ran with. To run the new parameters, resubmit them "
+                    f"(`slurmkit resubmit {plan.collection_name} --filter <state>`; scripts are "
+                    "regenerated from the file).",
+                    err=True,
+                )
             raise typer.Exit(0)
         collection_name, _spec_data = resolve_target_collection_for_generate(
             state,
@@ -198,6 +208,7 @@ def register(app: typer.Typer) -> None:
         dry_run: bool = typer.Option(False, "--dry-run", help="Preview without submitting."),
         yes: bool = typer.Option(False, "-y", "--yes", help="Skip confirmation prompt."),
         include_done: bool = typer.Option(False, "--include-done", help="Also submit runs whose done_when file exists (.py files)."),
+        into: Optional[str] = typer.Option(None, "--into", help="Which collection to submit when a .py file defines several."),
         force: bool = typer.Option(False, "--force", help="Overwrite job scripts that belong to another collection."),
     ) -> None:
         """Submit a collection's jobs with sbatch.
@@ -216,7 +227,7 @@ def register(app: typer.Typer) -> None:
                     param_hint="--filter",
                 )
             _submit_python(state, manager, Path(str(collection)), delay=delay, dry_run=dry_run, yes=yes,
-                           include_done=include_done, force=force)
+                           include_done=include_done, force=force, into=into)
         collection_name = resolve_collection_name(
             state,
             manager,
@@ -479,7 +490,7 @@ def _print_definition_plan(plan: DefinitionPlan, *, show_next: bool = False) -> 
         typer.echo(f"  {len(info['done']):>4} done       {_ids(info['done'])} (done_when satisfied; skipped)")
     typer.echo(f"  {info['tracked']:>4} tracked    {info['tracked_summary'] or '-'}")
     if info["changed"]:
-        typer.echo(f"  {len(info['changed']):>4} changed    {_ids(info['changed'])} (params differ; re-render with --update)")
+        typer.echo(f"  {len(info['changed']):>4} changed    {_ids(info['changed'])} (params differ from the file; apply with generate --update)")
     if info["removed"]:
         typer.echo(f"  {len(info['removed']):>4} removed    {_ids(info['removed'])} (no longer defined; kept in history)")
     typer.echo(f"  scripts    {info['scripts_dir']}")
@@ -501,8 +512,8 @@ def _print_definition_plan(plan: DefinitionPlan, *, show_next: bool = False) -> 
 
 
 def _submit_python(state, manager: CollectionManager, path: Path, *, delay: float, dry_run: bool, yes: bool,
-                   include_done: bool, force: bool) -> None:
-    plan = _plan_python(state, manager, path, None)
+                   include_done: bool, force: bool, into: Optional[str] = None) -> None:
+    plan = _plan_python(state, manager, path, into)
     _print_definition_plan(plan)
     pending_existing = []
     if plan.existing is not None:

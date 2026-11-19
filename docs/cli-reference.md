@@ -119,7 +119,7 @@ slurmkit generate SOURCE [--into NAME] [--dry-run] [-y] [--update] [--allow-dupl
 | `--into NAME` | Target collection. Required for YAML specs; for a `.py` file, picks one of several collections or overrides the name |
 | `--dry-run` | Preview without writing scripts |
 | `-y`, `--yes` | Skip the confirmation prompt |
-| `--update` | Re-render tracked runs whose params changed (`.py` files) |
+| `--update` | Make tracked runs follow changed params (`.py` files). Unsubmitted runs get a new script; submitted attempts are never rewritten, so resubmit to run the new params |
 | `--allow-duplicates` | Add jobs even if the same params are already in the collection (YAML specs) |
 | `--force` | Overwrite job scripts tracked by another collection |
 
@@ -148,7 +148,7 @@ slurmkit submit COLLECTION [--filter unsubmitted|all] [--delay SECONDS] [--dry-r
 | `--include-done` | Also submit runs whose `done_when` file exists (`.py` files) |
 | `--force` | Overwrite job scripts tracked by another collection (`.py` files) |
 
-Given a `collection.py`, `submit` first writes scripts for new runs (like `generate`), then submits every run that was never submitted and is not done. Each job ID is saved as soon as it is submitted, so an interrupted submit keeps the jobs already submitted. New attempts are recorded as `PENDING`.
+Given a `collection.py`, `submit` first writes scripts for new runs (like `generate`), then submits every run that was never submitted and is not done. Each job ID is written to a journal as soon as sbatch returns it, so an interrupted or killed submit loses nothing. Use `--into NAME` when the file defines several collections. New attempts are recorded as `PENDING`.
 
 ```bash
 slurmkit submit experiments/lr-sweep/collection.py --dry-run

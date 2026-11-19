@@ -37,7 +37,8 @@ trap 'rc=$?; slurmkit notify job --job-id "$SLURM_JOB_ID" --exit-code "$rc" || t
 
 cd {{ project_root | shell_quote }}
 export SLURMKIT_COLLECTION={{ collection | shell_quote }}
-export SLURMKIT_RUN_ID={{ job_name | shell_quote }}
+export SLURMKIT_RUN_ID={{ run.id | shell_quote }}
+export SLURMKIT_JOB_NAME={{ job_name | shell_quote }}
 {% if results_dir %}
 export SLURMKIT_RESULTS_DIR={{ results_dir | shell_quote }}
 {% endif %}
@@ -239,6 +240,7 @@ class DefinitionGenerator:
         script_path = output_dir / f"{job_name}.job"
         if not dry_run:
             output_dir.mkdir(parents=True, exist_ok=True)
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
             script_path.write_text(content, encoding="utf-8")
         return {"job_name": job_name, "script_path": script_path, "parameters": params}
 
@@ -350,6 +352,11 @@ def plan_definition(
         latest = job["attempts"][-1]
         category = "not_submitted" if not latest.get("job_id") else classify_state(latest.get("state"))
         plan.tracked_states[category] = plan.tracked_states.get(category, 0) + 1
+    for run in plan.new_runs + plan.done_runs + plan.changed_runs:
+        try:
+            generator.render_script(dict(run.params), run.id, run=run)
+        except Exception as exc:  # surface template/command errors before anything is written
+            raise DefinitionError(f"Cannot render the job script for run {run.id!r}: {type(exc).__name__}: {exc}") from exc
     defined_ids = {run.id for run in definition.runs}
     plan.removed = [name for name in tracked_jobs if name not in defined_ids]
     plan.clashes = find_script_owners(
@@ -404,7 +411,7 @@ def execute_definition_sync(
     to_add = list(plan.new_runs) + (list(plan.done_runs) if include_done else [])
     to_update = list(plan.changed_runs) if update else []
     if dry_run:
-        return {"added": len(to_add), "updated": len(to_update), "collection": plan.existing}
+        return {"added": len(to_add), "updated": len(to_update), "already_submitted": [], "collection": plan.existing}
 
     with manager.transaction(plan.collection_name, create=True, description=definition.description) as tracked:
         if definition.description:
@@ -418,18 +425,29 @@ def execute_definition_sync(
             info = generator.generate_one(generator.scripts_dir, dict(run.params), run.id, run=run)
             job = tracked.add_job(job_name=run.id, script_path=info["script_path"], parameters=dict(run.params))
             job.update(_job_fields(definition, run, project_root))
+        already_submitted: List[str] = []
         for run in to_update:
-            info = generator.generate_one(generator.scripts_dir, dict(run.params), run.id, run=run)
             job = tracked.get_job(run.id)
             if job is None:
                 continue
+            # The job now follows the file; attempts keep the parameters they
+            # ran with, and a submitted attempt's script is never rewritten.
             job["parameters"] = dict(run.params)
             job.update(_job_fields(definition, run, project_root))
-            if not job["attempts"][-1].get("job_id"):
-                job["attempts"][-1]["script_path"] = str(info["script_path"])
-                job["attempts"][-1]["parameters"] = dict(run.params)
+            latest = job["attempts"][-1]
+            if latest.get("job_id"):
+                already_submitted.append(run.id)
+                continue
+            info = generator.generate_one(generator.scripts_dir, dict(run.params), run.id, run=run)
+            latest["script_path"] = str(info["script_path"])
+            latest["parameters"] = dict(run.params)
         collection = tracked
-    return {"added": len(to_add), "updated": len(to_update), "collection": collection}
+    return {
+        "added": len(to_add),
+        "updated": len(to_update),
+        "already_submitted": already_submitted,
+        "collection": collection,
+    }
 
 
 def runs_to_submit(plan: DefinitionPlan, collection: TrackedCollection, *, include_done: bool = False) -> List[str]:

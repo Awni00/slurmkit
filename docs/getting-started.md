@@ -80,7 +80,7 @@ slurmkit submit experiments/lr-sweep/collection.py             # asks for confir
 slurmkit submit experiments/lr-sweep/collection.py -y          # no prompt
 ```
 
-`submit` writes job scripts for new runs, then submits every run that was never submitted and is not done. Job IDs are saved as each job is submitted, so stopping with Ctrl-C keeps the jobs already submitted.
+`submit` writes job scripts for new runs, then submits every run that was never submitted and is not done. Each job ID is journaled as soon as it is submitted, so an interrupted or killed `submit` keeps every job already submitted.
 
 Running `submit` again is safe. Add a value to the grid and `submit` again: only the new runs are submitted.
 

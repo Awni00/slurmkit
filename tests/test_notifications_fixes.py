@@ -145,8 +145,10 @@ def test_two_jobs_finishing_together_send_exactly_one_final(tmp_path, monkeypatc
     assert second.exit_code == 0
     assert second.payload["event"] == "collection_failed"
     assert len(transport.calls) == 1
-    # Job 100 is settled, so the second refresh no longer asks sacct about it.
-    assert queried[-1] == ["200"]
+    # Job 100's outcome came from its own trap, so sacct is still asked about it,
+    # but its RUNNING answer never moves it back to running.
+    assert queried[-1] == ["100", "200"]
+    assert manager.load("exp").jobs[0]["attempts"][0]["state"] == "COMPLETED"
 
     again = _final(service, "200", 1)
     assert "already sent" in again.messages[-1]

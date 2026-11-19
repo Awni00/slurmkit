@@ -161,7 +161,7 @@ These paths are derived from the project root and are not configurable:
 | `SLURMKIT_DEBUG` | `1` prints the full traceback on errors |
 | `SLURM_CLUSTER_NAME` | Used for `slurm.cluster_name` when the config leaves it empty |
 
-Generated job scripts also export `SLURMKIT_COLLECTION`, `SLURMKIT_RUN_ID` and `SLURMKIT_RESULTS_DIR` (Python collections). `slurmkit notify` uses `SLURMKIT_COLLECTION` to find the collection.
+Generated job scripts also export `SLURMKIT_COLLECTION`, `SLURMKIT_RUN_ID`, `SLURMKIT_JOB_NAME` and `SLURMKIT_RESULTS_DIR` (Python collections). `slurmkit notify` uses `SLURMKIT_COLLECTION` to find the collection.
 
 ## Timestamps
 

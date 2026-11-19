@@ -151,7 +151,11 @@ def collection_rows(
             "tags": ",".join(job.get("tags") or []) or None,
         }
         metrics_file = _metrics_path(template=template, job=job, row=row, root=root)
-        row["params"] = dict(job.get("parameters") or {})
+        # What this attempt actually ran with (resubmit --extra-params included).
+        row["params"] = {
+            **dict(attempt.get("parameters") or job.get("parameters") or {}),
+            **dict(attempt.get("extra_params") or {}),
+        }
         row["metrics"] = _read_metrics(metrics_file) if metrics_file is not None else {}
         rows.append(row)
     return rows

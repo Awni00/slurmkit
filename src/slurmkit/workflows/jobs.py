@@ -333,23 +333,31 @@ def plan_submit_collection(
 
 
 class _SubmissionRecorder:
-    """Persist submissions in small batches under the collection lock.
+    """Persist submissions durably without holding the collection lock.
 
-    Job IDs are written within ``flush_seconds`` of sbatch returning and always
-    on exit (including Ctrl-C), without holding the lock for the whole loop,
-    so a job's notify trap is never blocked by a long submission.
+    Each accepted job ID is first appended to a journal file (fsync'd), so it
+    survives Ctrl-C, SIGTERM or SIGKILL. The collection file itself is updated
+    in small batches under the lock, so a job's notify trap is never blocked
+    by a long submission loop.
     """
 
     def __init__(self, manager: CollectionManager, collection: Collection, flush_seconds: float = 2.0):
         self.manager = manager
         self.collection = collection
         self.flush_seconds = flush_seconds
-        self._pending: List[Any] = []
+        self._pending: List[Dict[str, Any]] = []
         self._last_flush = time.monotonic()
 
-    def record(self, apply) -> None:
-        apply(self.collection)  # keep the in-memory copy current for callers
-        self._pending.append(apply)
+    def record(self, entry: Dict[str, Any]) -> None:
+        entry = {
+            "submitted_at": now_iso(),
+            "hostname": socket.gethostname(),
+            "cluster": current_cluster_name(),
+            **entry,
+        }
+        self.manager.journal_append(self.collection.name, entry)
+        self.collection.apply_submission(entry)  # keep the in-memory copy current for callers
+        self._pending.append(entry)
         if time.monotonic() - self._last_flush >= self.flush_seconds:
             self.flush()
 
@@ -358,44 +366,10 @@ class _SubmissionRecorder:
             return
         pending, self._pending = self._pending, []
         with self.manager.transaction(self.collection.name, create=True) as fresh:
-            for apply in pending:
-                apply(fresh)
+            for entry in pending:
+                fresh.apply_submission(entry)
+        self.manager.journal_discard(self.collection.name)
         self._last_flush = time.monotonic()
-
-
-def _record_submission(
-    collection: Collection,
-    *,
-    job_name: str,
-    job_id: Optional[str],
-    script_path: Path,
-    output_path: Optional[Path],
-) -> None:
-    job = collection.get_job(job_name)
-    if job is None:
-        return
-    primary = job["attempts"][0]
-    if primary.get("job_id") is None:
-        collection.update_job(
-            job_name,
-            job_id=job_id,
-            state="PENDING",  # sbatch accepted it; the next refresh has the real state
-            output_path=output_path,
-            submitted_at=now_iso(),
-            hostname=socket.gethostname(),
-            cluster=current_cluster_name(),
-        )
-    else:
-        # Already submitted once: keep that history and add a new attempt.
-        collection.add_resubmission(
-            job_name,
-            job_id=str(job_id),
-            output_path=output_path,
-            attempt_job_name=job_name,
-            attempt_script_path=script_path,
-            attempt_parameters=job.get("parameters", {}),
-            regenerated=False,
-        )
 
 
 def execute_submit_collection(
@@ -432,13 +406,13 @@ def execute_submit_collection(
                             config=manager.config,
                         )
                     recorder.record(
-                        lambda coll, item=item, job_id=job_id, output_path=output_path: _record_submission(
-                            coll,
-                            job_name=item["job_name"],
-                            job_id=job_id,
-                            script_path=item["path"],
-                            output_path=output_path,
-                        )
+                        {
+                            "kind": "submit",
+                            "job_name": item["job_name"],
+                            "job_id": job_id,
+                            "script_path": str(item["path"]),
+                            "output_path": str(output_path) if output_path else None,
+                        }
                     )
             if delay > 0 and index < len(plan.items) - 1 and not dry_run:
                 time.sleep(delay)
@@ -740,15 +714,16 @@ def _resubmit_items(manager, plan, dry_run, results, recorder) -> None:
                 )
             attempt_parameters = item["effective_params"] if item["regenerated"] else item["job"].get("parameters", {})
             recorder.record(
-                lambda coll, item=item, job_id=job_id, output_path=output_path, script=attempt_script_path, params=attempt_parameters: coll.add_resubmission(
-                    item["job_name"],
-                    job_id=str(job_id),
-                    output_path=output_path,
-                    extra_params=item["resolved_extra_params"],
-                    submission_group=plan.submission_group,
-                    attempt_job_name=item["attempt_job_name"],
-                    attempt_script_path=script,
-                    attempt_parameters=params,
-                    regenerated=item["regenerated"],
-                )
+                {
+                    "kind": "resubmit",
+                    "job_name": item["job_name"],
+                    "job_id": job_id,
+                    "output_path": str(output_path) if output_path else None,
+                    "extra_params": item["resolved_extra_params"],
+                    "submission_group": plan.submission_group,
+                    "attempt_job_name": item["attempt_job_name"],
+                    "script_path": str(attempt_script_path),
+                    "attempt_parameters": attempt_parameters,
+                    "regenerated": item["regenerated"],
+                }
             )

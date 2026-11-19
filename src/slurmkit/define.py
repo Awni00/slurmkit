@@ -38,6 +38,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+=-]*$")
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+RESERVED_PLACEHOLDERS = ("run_id", "collection", "results_dir")
+
+
+def fill_placeholders(text: str, values: Mapping[str, Any]) -> str:
+    """Replace ``{name}`` for names in ``values``; leave every other brace alone.
+
+    Shell ``${HOME}``, awk ``{print $1}`` and inline JSON pass through untouched.
+    """
+    return _PLACEHOLDER_RE.sub(
+        lambda match: str(values[match.group(1)]) if match.group(1) in values else match.group(0),
+        text,
+    )
 
 CommandSpec = Union[str, Sequence[str], Callable[["Run"], Union[str, Sequence[str]]]]
 DoneSpec = Union[str, Callable[["Run", Path], bool]]
@@ -196,6 +209,12 @@ class Collection:
         for index, run in enumerate(self.runs):
             if not isinstance(run, Run):
                 raise TypeError(f"Collection {self.name!r}: runs[{index}] is {type(run).__name__}, expected Run.")
+            clashing = sorted(set(run.params) & set(RESERVED_PLACEHOLDERS))
+            if clashing:
+                raise ValueError(
+                    f"Collection {self.name!r}: run {run.id!r} uses reserved parameter name(s) "
+                    f"{', '.join(clashing)} (reserved for placeholders); rename them."
+                )
             if run.id in seen:
                 raise ValueError(f"Collection {self.name!r}: duplicate run id {run.id!r} (runs {seen[run.id]} and {index}).")
             seen[run.id] = index
@@ -223,21 +242,18 @@ class Collection:
             return None
         values: Dict[str, Any] = dict(run.params)
         values.update(run_id=run.id, collection=self.name)
-        try:
-            return self.results.format(**values)
-        except KeyError as exc:
-            raise ValueError(f"results={self.results!r} uses unknown placeholder {exc} for run {run.id!r}") from None
+        unknown = sorted({name for name in _PLACEHOLDER_RE.findall(self.results) if name not in values})
+        if unknown:
+            raise ValueError(f"results={self.results!r} uses unknown placeholder(s) {', '.join(unknown)} for run {run.id!r}")
+        return fill_placeholders(self.results, values)
 
     def command_for(self, run: Run) -> str:
         """Shell command for one run."""
         spec = self.command(run) if callable(self.command) else self.command
         values = self._placeholders(run)
         if isinstance(spec, str):
-            try:
-                return spec.format(**values)
-            except KeyError as exc:
-                raise ValueError(f"command uses unknown placeholder {exc} for run {run.id!r}") from None
-        parts = [str(part).format(**values) if "{" in str(part) else str(part) for part in spec]
+            return fill_placeholders(spec, values)
+        parts = [fill_placeholders(str(part), values) for part in spec]
         parts.extend(params_to_flags(run.params, style=self.flag_style))
         return shlex.join(parts)
 

@@ -760,6 +760,8 @@ class JobGenerator:
         output_dir = Path(output_dir)
         if not dry_run:
             output_dir.mkdir(parents=True, exist_ok=True)
+            if self.logs_dir is not None:
+                self.logs_dir.mkdir(parents=True, exist_ok=True)
 
         slurm_args, content = self._render_job(params, job_name)
         script_path = output_dir / f"{job_name}.job"

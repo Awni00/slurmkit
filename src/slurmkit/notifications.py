@@ -793,7 +793,12 @@ class NotificationService:
         if classify_state(attempt.get("state")) in _TERMINAL:
             return False
         attempt["state"] = "COMPLETED" if int(trigger_exit_code) == 0 else "FAILED"
-        attempt["completed_at"] = now_iso()  # also stops refresh from re-querying it
+        attempt["completed_at"] = now_iso()
+        # Provisional: refresh keeps it until sacct reports a final state (which
+        # may refine it, e.g. FAILED -> TIMEOUT) and never moves it back to RUNNING.
+        attempt["raw_state"] = {
+            "resolution": {"canonical_state": attempt["state"], "rule": "trigger_exit_code"}
+        }
         collection._touch()
         return True
 

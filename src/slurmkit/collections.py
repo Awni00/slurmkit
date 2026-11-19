@@ -41,7 +41,7 @@ from slurmkit.slurm import (
     get_canonical_sacct_states,
     resolve_job_output_path,
 )
-from slurmkit.utils.time import now_iso
+from slurmkit.utils.time import now_iso, parse_ts, to_iso
 
 try:  # libyaml bindings are ~5x faster for large collections
     _YamlLoader = yaml.CSafeLoader
@@ -767,14 +767,9 @@ class Collection:
         if not pairs:
             return 0
 
-        # Only attempts that are not settled yet need sacct; terminal states
-        # are final, which keeps refreshes of large finished collections cheap.
-        pending_pairs = [
-            (job, attempt)
-            for job, attempt in pairs
-            if classify_state(attempt.get("state")) not in {JOB_STATE_COMPLETED, JOB_STATE_FAILED}
-            or not attempt.get("completed_at")
-        ]
+        # Only attempts SLURM has not settled yet need sacct, which keeps
+        # refreshes of large finished collections cheap (see _is_settled).
+        pending_pairs = [(job, attempt) for job, attempt in pairs if not _is_settled(attempt)]
         queried_ids = {str(attempt["job_id"]) for _job, attempt in pending_pairs}
         info_map = get_canonical_sacct_states(sorted(queried_ids)) if queried_ids else {}
         updated = 0
@@ -796,23 +791,30 @@ class Collection:
                     changed = True
             info = info_map.get(job_id_text)
             if info is None:
-                # Only when SLURM was asked and has no record (e.g. purged from
-                # accounting) does a done_when marker written by the run stand in
-                # for completion. A state SLURM already reported is never overridden.
-                if (
-                    job_id_text in queried_ids
-                    and classify_state(attempt.get("state")) not in {JOB_STATE_FAILED}
-                    and attempt is job["attempts"][-1]
-                    and job.get("done_path")
-                    and classify_state(attempt.get("state")) != JOB_STATE_COMPLETED
-                    and (Path(config.project_root) / str(job["done_path"])).exists()
-                ):
+                if job_id_text not in queried_ids:
+                    continue
+                # sacct answered (it raises otherwise) and has no record of the
+                # job, e.g. purged from accounting.
+                if _done_marker_proves_completion(job, attempt, Path(config.project_root)):
                     attempt["state"] = "COMPLETED"
                     attempt["raw_state"] = {"resolution": {"canonical_state": "COMPLETED", "rule": "done_file"}}
                     updated += 1
                     changed = True
+                elif classify_state(attempt.get("state")) in {JOB_STATE_COMPLETED, JOB_STATE_FAILED} and attempt.get("completed_at"):
+                    # Keep the stored outcome and stop asking about it.
+                    attempt["raw_state"] = {
+                        "resolution": {"canonical_state": attempt.get("state"), "rule": "no_sacct_record"}
+                    }
+                    changed = True
                 continue
             new_state = info.get("state")
+            if _resolution_rule(attempt) in _PROVISIONAL_RULES and classify_state(new_state) in {
+                JOB_STATE_RUNNING,
+                JOB_STATE_PENDING,
+            }:
+                # The job's own EXIT trap recorded its outcome; sacct has not caught
+                # up yet. Never move it back to running.
+                continue
             if attempt.get("state") != new_state:
                 attempt["state"] = new_state
                 updated += 1
@@ -822,14 +824,60 @@ class Collection:
                 attempt["raw_state"] = raw_state
                 changed = True
             for field, key in (("started_at", "start"), ("completed_at", "end")):
-                value = info.get(key)
-                if value and value != "Unknown" and attempt.get(field) != value:
+                value = to_iso(info.get(key))  # sacct times are naive local time
+                if value and attempt.get(field) != value:
                     attempt[field] = value
                     changed = True
 
         if changed:
             self._touch()
         return updated
+
+    def apply_submission(self, entry: Dict[str, Any]) -> bool:
+        """Record one accepted sbatch submission (idempotent by SLURM job id).
+
+        ``entry`` is a journal record: kind ("submit" or "resubmit"), job_name,
+        job_id and optional output_path, script_path, submitted_at, extra_params,
+        submission_group, attempt_job_name, attempt_parameters, regenerated,
+        hostname, cluster. Returns True when the collection changed.
+        """
+        job = self.get_job(str(entry.get("job_name")))
+        job_id = _string_or_none(entry.get("job_id"))
+        if job is None or job_id is None:
+            return False
+        if any(str(attempt.get("job_id")) == job_id for attempt in job["attempts"]):
+            return False
+        primary = job["attempts"][0]
+        if entry.get("kind") == "submit" and primary.get("job_id") is None:
+            primary.update(
+                job_id=job_id,
+                state="PENDING",  # sbatch accepted it; the next refresh has the real state
+                submitted_at=entry.get("submitted_at") or _now_iso(),
+                hostname=entry.get("hostname"),
+                cluster=entry.get("cluster"),
+            )
+            if entry.get("output_path"):
+                primary["output_path"] = str(entry["output_path"])
+            self._touch()
+            return True
+        self.add_resubmission(
+            str(entry["job_name"]),
+            job_id=job_id,
+            output_path=entry.get("output_path"),
+            extra_params=entry.get("extra_params"),
+            submission_group=entry.get("submission_group"),
+            hostname=entry.get("hostname"),
+            attempt_job_name=entry.get("attempt_job_name") or str(entry["job_name"]),
+            attempt_script_path=entry.get("script_path"),
+            attempt_parameters=entry.get("attempt_parameters") or job.get("parameters", {}),
+            regenerated=entry.get("regenerated"),
+        )
+        attempt = job["attempts"][-1]
+        if entry.get("submitted_at"):
+            attempt["submitted_at"] = entry["submitted_at"]
+        if entry.get("cluster"):
+            attempt["cluster"] = entry["cluster"]
+        return True
 
     _STATE_FIELDS = ("state", "raw_state", "started_at", "completed_at", "output_path")
 
@@ -904,6 +952,45 @@ class Collection:
 
     def __repr__(self) -> str:
         return f"Collection(name={self.name!r}, jobs={len(self._jobs)})"
+
+
+# States SLURM may requeue a job from: never treat them as final.
+_REQUEUE_STATES = {"PREEMPTED", "NODE_FAIL"}
+# Outcomes recorded by slurmkit itself (a job's EXIT trap) that sacct must confirm.
+_PROVISIONAL_RULES = {"trigger_exit_code"}
+
+
+def _resolution_rule(attempt: Dict[str, Any]) -> Optional[str]:
+    raw = attempt.get("raw_state")
+    if isinstance(raw, dict) and isinstance(raw.get("resolution"), dict):
+        return raw["resolution"].get("rule")
+    return None
+
+
+def _is_settled(attempt: Dict[str, Any]) -> bool:
+    """True when SLURM has confirmed a final state, so sacct need not be asked again."""
+    state = str(attempt.get("state") or "").upper().split(" ")[0]
+    if classify_state(state) not in {JOB_STATE_COMPLETED, JOB_STATE_FAILED}:
+        return False
+    if state in _REQUEUE_STATES or not attempt.get("completed_at"):
+        return False
+    rule = _resolution_rule(attempt)
+    return rule is not None and rule not in _PROVISIONAL_RULES
+
+
+def _done_marker_proves_completion(job: Dict[str, Any], attempt: Dict[str, Any], project_root: Path) -> bool:
+    """A done_when file counts only for the latest attempt, if written after it was submitted."""
+    if attempt is not job["attempts"][-1] or not job.get("done_path"):
+        return False
+    if classify_state(attempt.get("state")) in {JOB_STATE_COMPLETED, JOB_STATE_FAILED}:
+        return False
+    marker = project_root / str(job["done_path"])
+    try:
+        written = marker.stat().st_mtime
+    except OSError:
+        return False
+    submitted = parse_ts(attempt.get("submitted_at"))
+    return submitted is not None and written >= submitted.timestamp()
 
 
 class CollectionNotFoundError(FileNotFoundError):
@@ -1116,10 +1203,12 @@ class CollectionManager:
                 collection = Collection(name=canonical_name, description=description)
             else:
                 raise self._not_found(canonical_name)
-            before = _snapshot(collection)
+            # Journal entries replayed by load() count as a change, so they get saved.
+            before = _snapshot(collection) if not self._journal_glob(canonical_name) else None
             yield collection
-            if not self.exists(canonical_name) or _snapshot(collection) != before:
+            if not self.exists(canonical_name) or before is None or _snapshot(collection) != before:
                 self.save(collection)
+                self._prune_journals(canonical_name)
 
     def load(self, name: str) -> Collection:
         canonical_name = self.normalize_name(name)
@@ -1130,7 +1219,84 @@ class CollectionManager:
             data = yaml.load(handle, Loader=_YamlLoader) or {}
         collection = Collection.from_dict(data)
         collection.name = canonical_name
+        self._replay_journals(collection)
         return collection
+
+    # -- submission journal --------------------------------------------------
+    # Every job ID sbatch accepts is appended (and fsync'd) to a per-process
+    # journal before anything else happens, so it survives Ctrl-C, SIGTERM or
+    # SIGKILL of `slurmkit submit`. Loads replay journals idempotently; saves
+    # under the lock remove journals whose writer is gone.
+
+    @property
+    def journal_dir(self) -> Path:
+        return self.collections_dir.parent / "journal"
+
+    def _journal_glob(self, name: str) -> List[Path]:
+        relative = collection_id_to_relative_path(name)
+        directory = self.journal_dir / relative.parent
+        if not directory.exists():
+            return []
+        return sorted(directory.glob(f"{relative.stem}.*.jsonl"))
+
+    def journal_path(self, name: str) -> Path:
+        relative = collection_id_to_relative_path(name)
+        host = re.sub(r"[^A-Za-z0-9_-]", "_", socket.gethostname())
+        return self.journal_dir / relative.parent / f"{relative.stem}.{host}.{os.getpid()}.jsonl"
+
+    def journal_append(self, name: str, entry: Dict[str, Any]) -> None:
+        path = self.journal_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, default=str) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def journal_discard(self, name: str) -> None:
+        try:
+            self.journal_path(name).unlink()
+        except FileNotFoundError:
+            pass
+
+    def _replay_journals(self, collection: Collection) -> bool:
+        changed = False
+        for path in self._journal_glob(collection.name):
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue  # a torn last line from a killed writer
+                changed = collection.apply_submission(entry) or changed
+        return changed
+
+    def _prune_journals(self, name: str) -> None:
+        """Delete journals of writers that are gone (their entries are now saved)."""
+        host = re.sub(r"[^A-Za-z0-9_-]", "_", socket.gethostname())
+        for path in self._journal_glob(name):
+            parts = path.name[: -len(".jsonl")].rsplit(".", 2)
+            if len(parts) != 3 or parts[1] != host:
+                continue
+            try:
+                pid = int(parts[2])
+            except ValueError:
+                continue
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+                continue  # still running; it saves and removes its own journal
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
 
     def save(self, collection: Collection) -> Path:
         self._ensure_dir()

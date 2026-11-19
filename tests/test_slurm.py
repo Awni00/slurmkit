@@ -419,3 +419,21 @@ def test_expand_tokens_supports_padding_and_unknown_tokens():
     assert _expand_slurm_filename_tokens("%x_%A_%a.out", job_id="77_3", job_name="sweep") == "sweep_77_3.out"
     assert _expand_slurm_filename_tokens("%N.%j.out", job_id="5", job_name="x") is None
     assert _expand_slurm_filename_tokens("100%%.%j", job_id="5", job_name="x") == "100%.5"
+
+
+def test_submit_creates_missing_log_directories(monkeypatch, tmp_path):
+    from slurmkit import slurm
+
+    script = tmp_path / "job.job"
+    script.write_text(
+        "#!/bin/bash\n#SBATCH --output=logs/run/%x.%j.out\n#SBATCH -e /abs_placeholder/%j.err\n",
+        encoding="utf-8",
+    )
+    script.write_text(script.read_text().replace("/abs_placeholder", str(tmp_path / "errs")), encoding="utf-8")
+    monkeypatch.setattr(slurm, "run_command", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="Submitted batch job 42", stderr=""))
+
+    ok, job_id, _ = slurm.submit_job(script, cwd=tmp_path)
+
+    assert ok and job_id == "42"
+    assert (tmp_path / "logs" / "run").is_dir()
+    assert (tmp_path / "errs").is_dir()

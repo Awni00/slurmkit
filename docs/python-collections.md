@@ -79,14 +79,14 @@ SLURM arguments are merged in this order (later wins): config `slurm_defaults`, 
 ### Commands
 
 - **List**: a command prefix; params are appended as flags. `["python", "train.py"]` with `{"batch_size": 32, "amp": True}` runs `python train.py --batch-size 32 --amp`. `False` and `None` values are left out; lists and dicts are passed as compact JSON.
-- **String**: a shell command formatted with placeholders, without flags: `"python train.py lr={lr} seed={seed}"`.
+- **String**: a shell command with placeholders, without flags: `"python train.py lr={lr} seed={seed}"`.
 - **Callable**: `f(run)` returning a list or a string.
 
-Placeholders `{run_id}`, `{collection}` and `{results_dir}` work in all three forms.
+Placeholders are `{run_id}`, `{collection}`, `{results_dir}` and `{<param>}`. Only those exact names are replaced; any other braces pass through unchanged, so `${HOME}`, `awk '{print $1}'` and inline JSON work as written. These three names are reserved and cannot be used as param names. `slurmkit plan` renders every new or changed script, so a template or command error shows up before anything is written.
 
 ### The generated job script
 
-Jobs run from the project root. The built-in template writes the `#SBATCH` lines, `--output` into the collection's logs folder, exports `SLURMKIT_COLLECTION`, `SLURMKIT_RUN_ID` and `SLURMKIT_RESULTS_DIR`, runs `setup`, creates the results directory and runs the command:
+Jobs run from the project root. The built-in template writes the `#SBATCH` lines, `--output` into the collection's logs folder, exports `SLURMKIT_COLLECTION`, `SLURMKIT_RUN_ID` (the run's id, the same for every attempt, which is useful for resuming a checkpoint), `SLURMKIT_JOB_NAME` (e.g. `<id>.resubmit-1`) and `SLURMKIT_RESULTS_DIR`, runs `setup`, creates the results directory and runs the command. slurmkit also creates the logs folder, since SLURM does not and a job whose log folder is missing fails without a log:
 
 ```bash
 #!/bin/bash
@@ -100,6 +100,7 @@ set -o pipefail
 cd /project
 export SLURMKIT_COLLECTION=lr-sweep/v1
 export SLURMKIT_RUN_ID=lr0.001_bs64_s0
+export SLURMKIT_JOB_NAME=lr0.001_bs64_s0
 export SLURMKIT_RESULTS_DIR=results/lr-sweep/v1/lr0.001_bs64_s0
 mkdir -p "$SLURMKIT_RESULTS_DIR"
 
@@ -125,7 +126,7 @@ Next: slurmkit submit experiments/lr-sweep/collection.py
 - **new**: runs not tracked yet. `generate` writes their scripts; `submit` also submits them.
 - **done**: new runs whose `done_when` file already exists (for example, run earlier by hand). Skipped unless `--include-done`.
 - **tracked**: runs already in the collection, with their latest state. `submit` never resubmits these; use `slurmkit resubmit <collection> --filter failed`.
-- **changed**: tracked runs whose params differ from the file. Re-render their scripts with `generate --update`. Earlier attempts stay in the history.
+- **changed**: tracked runs whose params differ from the file. `generate --update` makes the job follow the file. A run that was never submitted gets a new script. For a submitted run, its past attempts keep their scripts and the params they ran with; resubmit it (`slurmkit resubmit <collection> --filter <state>`) to run the new params. `plan` compares params only, not `slurm=` or `command=` changes; resubmissions always use the current file.
 - **removed**: tracked runs no longer in the file. They are kept and not cancelled.
 
 `submit collection.py` asks for confirmation (skip it with `-y`), and `--dry-run` shows what it would do.
@@ -135,7 +136,7 @@ Next: slurmkit submit experiments/lr-sweep/collection.py
 When the run writes the file named by `done_when` into `$SLURMKIT_RESULTS_DIR`, slurmkit treats it as finished:
 
 - `submit` skips it (so re-running a sweep after fixing a bug only reruns what did not finish);
-- if SLURM no longer has a record of the job, `status` shows it as completed instead of unknown.
+- if `sacct` answers but no longer has a record of the job, `status` shows it as completed, provided the file was written after the job was submitted.
 
 SLURM's own state remains the source of truth while it has one.
 

@@ -135,3 +135,17 @@ def test_resubmit_dry_run_with_regeneration_reports_cleanly(tmp_path, monkeypatc
     assert "Script not found" not in captured.err
     assert "Extra params: resume=true" in captured.out
     assert "[dry-run] Would resubmit 2 job(s)" in captured.out
+
+
+def test_submit_picks_collection_with_into(tmp_path, monkeypatch):
+    config = _project(tmp_path)
+    path = tmp_path / "multi.py"
+    path.write_text(
+        "from slurmkit import Collection, Run\n"
+        "COLLECTIONS = [Collection(name=n, command=['echo'], runs=[Run('a')]) for n in ('one', 'two')]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("slurmkit.workflows.jobs.submit_job", lambda script, dry_run=False: (True, "9", "ok"))
+    assert main(["--config", str(config), "submit", str(path), "-y"]) == 2
+    assert main(["--config", str(config), "submit", str(path), "--into", "two", "-y"]) == 0
+    assert _manager(tmp_path).exists("two") and not _manager(tmp_path).exists("one")

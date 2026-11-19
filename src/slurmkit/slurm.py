@@ -280,6 +280,12 @@ def _query_sacct_rows(
     ]
 
     result = run_command(cmd)
+    if getattr(result, "returncode", 0) != 0:
+        detail = (getattr(result, "stderr", "") or result.stdout or "").strip().splitlines()
+        raise SlurmCommandError(
+            f"sacct failed (exit {result.returncode}): {detail[-1] if detail else 'no output'}",
+            command=cmd,
+        )
     rows: List[Dict[str, str]] = []
     for line in result.stdout.splitlines():
         if not line.strip():
@@ -681,8 +687,8 @@ def _expand_slurm_filename_tokens(pattern: str, *, job_id: str, job_name: Option
     return None if unknown else expanded
 
 
-def _extract_output_directive(script_path: Path) -> Optional[str]:
-    """Return the ``#SBATCH --output``/``-o`` value of a job script, if any."""
+def _extract_output_directive(script_path: Path, *, long: str = "--output", short: str = "-o") -> Optional[str]:
+    """Return the ``#SBATCH --output``/``-o`` (or --error/-e) value of a job script, if any."""
     try:
         lines = script_path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -695,16 +701,16 @@ def _extract_output_directive(script_path: Path) -> Optional[str]:
         directive = stripped[len("#SBATCH"):].strip()
         if not directive:
             continue
-        if directive.startswith("--output="):
+        if directive.startswith(f"{long}="):
             return directive.split("=", 1)[1].strip().strip("'\"")
-        if directive.startswith("-o") and len(directive) > 2 and not directive[2].isspace():
+        if directive.startswith(short) and len(directive) > 2 and not directive[2].isspace():
             return directive[2:].strip().strip("'\"")
         try:
             parts = shlex.split(directive)
         except ValueError:
             parts = directive.split()
         for index, part in enumerate(parts):
-            if part in {"--output", "-o"} and index + 1 < len(parts):
+            if part in {long, short} and index + 1 < len(parts):
                 return parts[index + 1].strip().strip("'\"")
     return None
 
@@ -802,6 +808,23 @@ def resolve_job_output_path(
 # Job Submission
 # =============================================================================
 
+def _ensure_log_dirs(script_path: Path, cwd: Path) -> None:
+    """Create the folders of #SBATCH --output/--error: SLURM does not, and a job
+    whose log folder is missing fails at start without writing anything."""
+    for long, short in (("--output", "-o"), ("--error", "-e")):
+        value = _extract_output_directive(script_path, long=long, short=short)
+        if not value:
+            continue
+        parent = Path(value).expanduser().parent
+        if "%" in str(parent) or str(parent) in ("", "."):
+            continue
+        target = parent if parent.is_absolute() else cwd / parent
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # sbatch reports the real problem
+
+
 def submit_job(
     script_path: Union[str, Path],
     dry_run: bool = False,
@@ -827,6 +850,7 @@ def submit_job(
 
     if cwd is None:
         cwd = get_config().project_root
+    _ensure_log_dirs(script_path, Path(cwd))
     try:
         result = run_command(cmd, cwd=cwd)
     except SlurmCommandError as exc:

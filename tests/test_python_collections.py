@@ -243,3 +243,83 @@ def test_export_rows_include_params_and_metrics(tmp_path):
     assert table[0]["metric.val.acc"] == "0.91"
     assert table[1]["metric.val.acc"] == ""
     assert json.loads(format_rows(rows, "json"))[0]["params"] == {"lr": 0.1, "seed": 0}
+
+
+def test_update_never_rewrites_a_submitted_attempt(tmp_path):
+    config, manager = _project(tmp_path)
+    path = _write_definition(tmp_path, lrs=(0.1,), seeds=1)
+    execute_definition_sync(
+        config=config, manager=manager,
+        plan=plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path)),
+    )
+    with manager.transaction("sweep/v1") as tracked:
+        tracked.jobs[0]["attempts"][0].update(job_id="5", state="COMPLETED", completed_at="2026-01-01T00:00:00")
+    script = Path(manager.load("sweep/v1").jobs[0]["attempts"][0]["script_path"])
+    before = script.read_text()
+
+    path.write_text(path.read_text().replace('{"lr": lr, "seed": s}', '{"lr": lr, "seed": s, "epochs": 5}'))
+    plan = plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path))
+    result = execute_definition_sync(config=config, manager=manager, plan=plan, update=True)
+
+    assert result["already_submitted"] == ["lr0.1_s0"]
+    job = manager.load("sweep/v1").jobs[0]
+    assert script.read_text() == before                      # the script that ran is untouched
+    assert "epochs" not in job["attempts"][0]["parameters"]  # the attempt keeps what it ran with
+    assert job["parameters"]["epochs"] == 5                  # the job follows the file for the next attempt
+    rows = collection_rows(manager.load("sweep/v1"), config=config)
+    assert "epochs" not in rows[0]["params"]                 # export reports what actually ran
+
+
+def test_export_includes_resubmit_extra_params(tmp_path):
+    config, manager = _project(tmp_path)
+    path = _write_definition(tmp_path, lrs=(0.1,), seeds=1)
+    execute_definition_sync(
+        config=config, manager=manager,
+        plan=plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path)),
+    )
+    with manager.transaction("sweep/v1") as tracked:
+        tracked.jobs[0]["attempts"][0].update(job_id="5", state="OUT_OF_MEMORY")
+        tracked.add_resubmission("lr0.1_s0", job_id="6", extra_params={"grad_accum": "4"}, regenerated=False)
+    rows = collection_rows(manager.load("sweep/v1"), config=config)
+    assert rows[0]["params"]["grad_accum"] == "4"
+
+
+def test_braces_that_are_not_placeholders_pass_through():
+    run = Run("a", {"lr": 0.1})
+    shell = Collection(
+        name="s",
+        command="echo ${HOME} && awk '{print $1}' f && python t.py --cfg '{\"k\": 1}' --lr {lr} --id {run_id}",
+        runs=[run],
+    )
+    assert shell.command_for(run) == (
+        "echo ${HOME} && awk '{print $1}' f && python t.py --cfg '{\"k\": 1}' --lr 0.1 --id a"
+    )
+    listed = Collection(name="s", command=["python", "t.py", '{"a": 1}', "${SCRATCH}/{run_id}"], runs=[run])
+    assert listed.command_for(run) == "python t.py '{\"a\": 1}' '${SCRATCH}/a' --lr 0.1"
+
+
+def test_reserved_param_names_are_rejected():
+    with pytest.raises(ValueError, match="reserved"):
+        Collection(name="s", command=["x"], runs=[Run("a", {"results_dir": "x"})])
+
+
+def test_run_id_stays_stable_across_resubmissions(tmp_path):
+    from slurmkit.definitions import DefinitionGenerator
+
+    config, _manager = _project(tmp_path)
+    definition = load_definition(_write_definition(tmp_path, lrs=(0.1,), seeds=1), project_root=tmp_path)
+    generator = DefinitionGenerator(definition, config=config)
+    script = generator.render_script({"lr": 0.1, "seed": 0, "resume": "true"}, "lr0.1_s0.resubmit-1")
+    assert "export SLURMKIT_RUN_ID=lr0.1_s0\n" in script
+    assert "export SLURMKIT_JOB_NAME=lr0.1_s0.resubmit-1\n" in script
+    assert "--resume true" in script
+
+
+def test_plan_reports_render_errors_before_writing(tmp_path):
+    config, manager = _project(tmp_path)
+    path = _write_definition(tmp_path, lrs=(0.1,), seeds=1)
+    path.write_text(path.read_text().replace(
+        'results="results/{collection}/{run_id}"', 'results="results/{collection}/{typo}"'
+    ))
+    with pytest.raises((DefinitionError, ValueError), match="typo"):
+        plan_definition(config=config, manager=manager, definition=load_definition(path, project_root=tmp_path))

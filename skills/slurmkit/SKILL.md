@@ -37,7 +37,7 @@ Agents have no terminal to answer prompts. Use:
 | Starter YAML spec | `slurmkit spec-template -o experiments/X/job_spec.yaml` |
 | Preview changes (read-only) | `slurmkit plan experiments/X/collection.py --json` |
 | Write scripts only | `slurmkit generate experiments/X/collection.py -y` |
-| Re-render runs whose params changed | `slurmkit generate experiments/X/collection.py --update -y` |
+| Apply changed params (unsubmitted runs re-rendered; submitted attempts untouched) | `slurmkit generate experiments/X/collection.py --update -y`, then `resubmit` the submitted ones |
 | Submit new runs | `slurmkit --nointeractive submit experiments/X/collection.py -y` |
 | Preview submit | `slurmkit submit experiments/X/collection.py --dry-run` |
 | Progress | `slurmkit status NAME --json` |

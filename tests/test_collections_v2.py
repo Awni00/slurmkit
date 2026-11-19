@@ -7,6 +7,8 @@ import os
 import stat
 
 import pytest
+
+from slurmkit.utils.time import to_iso
 import yaml
 
 from slurmkit.collections import Collection, CollectionManager
@@ -300,8 +302,8 @@ def test_collection_refresh_states_uses_canonical_state_and_persists_raw_state(m
     attempt = collection.jobs[0]["attempts"][0]
     assert attempt["state"] == "COMPLETED"
     assert attempt["raw_state"]["resolution"]["canonical_state"] == "COMPLETED"
-    assert attempt["started_at"] == "2026-04-05T10:00:00"
-    assert attempt["completed_at"] == "2026-04-05T10:05:00"
+    assert attempt["started_at"] == to_iso("2026-04-05T10:00:00")
+    assert attempt["completed_at"] == to_iso("2026-04-05T10:05:00")
 
     manager.save(collection)
     restored = manager.load("exp1")
