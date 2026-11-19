@@ -10,17 +10,13 @@ from typing import Any, Dict, Optional
 
 import yaml
 
+from slurmkit.config import _deep_merge
+
 from slurmkit.config import DEFAULT_CONFIG, format_config_yaml
 
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    merged = deepcopy(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = deep_merge(merged[key], value)
-        else:
-            merged[key] = deepcopy(value)
-    return merged
+    return _deep_merge(base, override)
 
 
 def load_config_data(path: Path) -> Dict[str, Any]:

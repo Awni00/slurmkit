@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from slurmkit.collections import Collection, CollectionManager
 from slurmkit.config import Config
-from slurmkit.slurm import find_job_output, parse_timestamp
+from slurmkit.slurm import STATE_FAILED, classify_state, find_job_output
+from slurmkit.utils.time import now, parse_ts, seconds_between
 from slurmkit.sync import SyncManager
 
 from .shared import ReviewPlan, format_review
@@ -24,11 +25,9 @@ class CleanOutputsPlan:
 
 
 def _attempt_runtime_seconds(attempt: Dict[str, Any]) -> Optional[int]:
-    started_at = parse_timestamp(attempt.get("started_at"))
-    completed_at = parse_timestamp(attempt.get("completed_at"))
-    if started_at is None or completed_at is None:
+    if not attempt.get("completed_at"):
         return None
-    return max(int((completed_at - started_at).total_seconds()), 0)
+    return seconds_between(attempt.get("started_at"), attempt.get("completed_at"))
 
 
 def plan_clean_collection_outputs(
@@ -38,16 +37,16 @@ def plan_clean_collection_outputs(
     threshold_seconds: int,
     min_age_days: int,
 ) -> CleanOutputsPlan:
-    age_cutoff = datetime.now() - timedelta(days=min_age_days)
+    age_cutoff = now() - timedelta(days=min_age_days)
     jobs_dir = config.get_path("jobs_dir")
     files: List[Dict[str, Any]] = []
     seen_paths: set[str] = set()
 
     for job in collection.jobs:
         for attempt in job.get("attempts", []):
-            if str(attempt.get("state") or "").upper() != "FAILED":
+            if classify_state(attempt.get("state")) != STATE_FAILED:
                 continue
-            completed_at = parse_timestamp(attempt.get("completed_at"))
+            completed_at = parse_ts(attempt.get("completed_at"))
             if completed_at is None or completed_at > age_cutoff:
                 continue
             runtime_seconds = _attempt_runtime_seconds(attempt)
@@ -61,7 +60,12 @@ def plan_clean_collection_outputs(
                 if candidate.exists():
                     path_obj = candidate
             if path_obj is None and jobs_dir is not None and attempt.get("job_id"):
-                matches = find_job_output(str(attempt["job_id"]), jobs_dir, config)
+                matches = find_job_output(
+                    str(attempt["job_id"]),
+                    jobs_dir,
+                    config,
+                    job_name=attempt.get("job_name") or job.get("job_name"),
+                )
                 if matches:
                     path_obj = matches[0]
             if path_obj is None:

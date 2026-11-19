@@ -84,7 +84,6 @@ class TestConfig:
             assert config.get("jobs_dir") == DEFAULT_CONFIG["jobs_dir"]
             assert config.get("ui.mode") == "auto"
             assert config.get("ui.interactive") is True
-            assert config.get("ui.show_banner") is True
             assert config.collections_dir == Path(tmpdir) / ".slurmkit" / "collections"
             assert config.sync_dir == Path(tmpdir) / ".slurmkit" / "sync"
             assert config.collection_locks_dir == Path(tmpdir) / ".slurmkit" / "locks" / "collections"

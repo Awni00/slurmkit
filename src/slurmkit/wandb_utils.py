@@ -126,52 +126,6 @@ def _format_runtime(seconds: int) -> str:
     return " ".join(parts)
 
 
-def parse_runtime_to_seconds(runtime_str: str) -> int:
-    """
-    Parse a runtime string into total seconds.
-
-    Supports formats:
-    - Numeric seconds (e.g., "3600")
-    - "H:MM:SS" or "H:MM:SS.microseconds"
-    - "X days, H:MM:SS"
-
-    Args:
-        runtime_str: Runtime string to parse.
-
-    Returns:
-        Total seconds, or -1 if parsing fails.
-    """
-    if not runtime_str or runtime_str == "N/A":
-        return -1
-
-    # Try parsing as a number (seconds)
-    try:
-        return int(float(runtime_str))
-    except (ValueError, TypeError):
-        pass
-
-    # Try parsing timedelta string format
-    try:
-        days = 0
-        time_part = runtime_str
-
-        if "day" in runtime_str:
-            day_part, time_part = runtime_str.split(", ", 1)
-            days = int(day_part.split()[0])
-
-        parts = time_part.split(":")
-        if len(parts) == 3:
-            hours = int(parts[0])
-            minutes = int(parts[1])
-            seconds = float(parts[2])
-            return int(days * 86400 + hours * 3600 + minutes * 60 + seconds)
-
-    except (ValueError, IndexError):
-        pass
-
-    return -1
-
-
 # =============================================================================
 # W&B Run Queries
 # =============================================================================
@@ -251,14 +205,14 @@ def get_failed_runs(
             run_info = get_run_info(run)
 
             # Check age
+            # Runs whose age cannot be determined are never candidates for deletion.
             started_at_str = run_info["started_at"]
-            if started_at_str != "Unknown":
-                try:
-                    started_at = datetime.strptime(started_at_str, "%Y-%m-%d %H:%M:%S")
-                    if started_at > age_cutoff:
-                        continue  # Skip recent runs
-                except ValueError:
-                    continue
+            try:
+                started_at = datetime.strptime(started_at_str, "%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError):
+                continue
+            if started_at > age_cutoff:
+                continue  # Skip recent runs
 
             # Check runtime
             runtime_seconds = run_info["runtime_seconds"]
@@ -275,111 +229,6 @@ def get_failed_runs(
             continue
 
     return failed_runs
-
-
-# =============================================================================
-# Cleanup Functions
-# =============================================================================
-
-def clean_failed_runs(
-    projects: List[str],
-    entity: Optional[str] = None,
-    threshold_seconds: int = 300,
-    min_age_days: int = 3,
-    dry_run: bool = False,
-    confirm_callback: Optional[Callable[[List[Dict]], bool]] = None,
-    config: Optional[Config] = None,
-) -> Dict[str, Any]:
-    """
-    Clean up failed W&B runs with short runtimes.
-
-    Args:
-        projects: List of W&B project names to clean.
-        entity: W&B entity.
-        threshold_seconds: Maximum runtime in seconds for runs to delete.
-        min_age_days: Minimum age in days for runs to consider.
-        dry_run: If True, don't actually delete runs.
-        confirm_callback: Optional callback for confirmation. Takes list of runs,
-            returns True to proceed with deletion.
-        config: Configuration object.
-
-    Returns:
-        Dictionary with cleanup results:
-        - projects_scanned: Number of projects scanned
-        - runs_found: Total runs matching criteria
-        - runs_deleted: Number of runs deleted
-        - errors: List of error messages
-    """
-    if config is None:
-        config = get_config()
-
-    if entity is None:
-        entity = config.get("wandb.entity")
-
-    all_failed_runs = []
-    errors = []
-
-    # Collect failed runs from all projects
-    for project in projects:
-        try:
-            failed_runs = get_failed_runs(
-                project=project,
-                entity=entity,
-                threshold_seconds=threshold_seconds,
-                min_age_days=min_age_days,
-                config=config,
-            )
-            # Add project info to each run
-            for run_info in failed_runs:
-                run_info["project"] = project
-            all_failed_runs.extend(failed_runs)
-        except Exception as e:
-            errors.append(f"Error accessing project '{project}': {e}")
-
-    if not all_failed_runs:
-        return {
-            "projects_scanned": len(projects),
-            "runs_found": 0,
-            "runs_deleted": 0,
-            "errors": errors,
-        }
-
-    # Confirm deletion if callback provided
-    if confirm_callback is not None:
-        if not confirm_callback(all_failed_runs):
-            return {
-                "projects_scanned": len(projects),
-                "runs_found": len(all_failed_runs),
-                "runs_deleted": 0,
-                "errors": errors,
-                "aborted": True,
-            }
-
-    if dry_run:
-        return {
-            "projects_scanned": len(projects),
-            "runs_found": len(all_failed_runs),
-            "runs_deleted": 0,
-            "dry_run": True,
-            "errors": errors,
-        }
-
-    # Delete runs
-    deleted_count = 0
-    for run_info in all_failed_runs:
-        try:
-            run_obj = run_info["_run_obj"]
-            run_obj.delete()
-            deleted_count += 1
-        except Exception as e:
-            errors.append(f"Error deleting run '{run_info.get('name', 'unknown')}': {e}")
-
-    return {
-        "projects_scanned": len(projects),
-        "runs_found": len(all_failed_runs),
-        "runs_deleted": deleted_count,
-        "errors": errors,
-    }
 
 
 def format_runs_table(runs: List[Dict[str, Any]]) -> str:

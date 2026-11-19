@@ -17,10 +17,10 @@ import socket
 import stat
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Union
@@ -28,22 +28,43 @@ from typing import Any, Dict, Iterator, List, Optional, Set, Union
 import yaml
 
 from slurmkit.config import Config, get_config
-from slurmkit.slurm import get_canonical_sacct_states, resolve_job_output_path
+from slurmkit.slurm import (
+    STATE_COMPLETED,
+    STATE_FAILED,
+    STATE_PENDING,
+    STATE_RUNNING,
+    STATE_UNKNOWN,
+    SlurmCommandError,
+    SlurmUnavailableError,
+    classify_state,
+    current_cluster_name,
+    get_canonical_sacct_states,
+    resolve_job_output_path,
+)
+from slurmkit.utils.time import now_iso
+
+try:  # libyaml bindings are ~5x faster for large collections
+    _YamlLoader = yaml.CSafeLoader
+    _YamlDumper = yaml.CSafeDumper
+except AttributeError:  # pragma: no cover - depends on how PyYAML was built
+    _YamlLoader = yaml.SafeLoader
+    _YamlDumper = yaml.SafeDumper
 
 
 COLLECTION_SCHEMA_VERSION = 2
 
-JOB_STATE_PENDING = "pending"
-JOB_STATE_RUNNING = "running"
-JOB_STATE_COMPLETED = "completed"
-JOB_STATE_FAILED = "failed"
-JOB_STATE_UNKNOWN = "unknown"
+JOB_STATE_PENDING = STATE_PENDING
+JOB_STATE_RUNNING = STATE_RUNNING
+JOB_STATE_COMPLETED = STATE_COMPLETED
+JOB_STATE_FAILED = STATE_FAILED
+JOB_STATE_UNKNOWN = STATE_UNKNOWN
+JOB_STATE_NOT_SUBMITTED = "not_submitted"
 
 _COLLECTION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return now_iso()
 
 
 def _run_git_command(args: List[str]) -> Optional[str]:
@@ -153,13 +174,15 @@ class Collection:
         self.version = version
         self.name = name
         self.description = description
-        self.cluster = cluster or socket.gethostname()
+        self.cluster = cluster or current_cluster_name() or socket.gethostname()
         now = _now_iso()
         self.created_at = created_at or now
         self.updated_at = updated_at or now
         self.parameters = dict(parameters or {})
         self.generation = dict(generation or {})
         self.notifications = dict(notifications or {})
+        # Top-level keys this version does not model (kept on save).
+        self.extra: Dict[str, Any] = {}
         self._jobs: List[Dict[str, Any]] = [
             self._normalize_job(job)
             for job in (jobs or [])
@@ -173,25 +196,7 @@ class Collection:
         self.updated_at = _now_iso()
 
     def _normalize_state(self, state: Optional[str]) -> str:
-        if state is None:
-            return JOB_STATE_UNKNOWN
-        state_upper = str(state).upper()
-        if state_upper in ("PENDING", "REQUEUED", "SUSPENDED"):
-            return JOB_STATE_PENDING
-        if state_upper in ("RUNNING", "COMPLETING"):
-            return JOB_STATE_RUNNING
-        if state_upper == "COMPLETED":
-            return JOB_STATE_COMPLETED
-        if state_upper in (
-            "FAILED",
-            "CANCELLED",
-            "TIMEOUT",
-            "NODE_FAIL",
-            "PREEMPTED",
-            "OUT_OF_MEMORY",
-        ):
-            return JOB_STATE_FAILED
-        return JOB_STATE_UNKNOWN
+        return classify_state(state)
 
     def _new_attempt(
         self,
@@ -211,14 +216,22 @@ class Collection:
         extra_params: Optional[Dict[str, Any]] = None,
         regenerated: Optional[bool] = None,
         raw_state: Optional[Dict[str, Any]] = None,
+        cluster: Optional[str] = None,
+        stamp: bool = True,
     ) -> Dict[str, Any]:
-        git_metadata = _get_git_metadata()
+        # Provenance (host, cluster, git) is stamped only on attempts created
+        # here and now; attempts loaded from disk keep exactly what they had.
+        git_metadata = _get_git_metadata() if stamp else {"git_branch": None, "git_commit_id": None}
+        if stamp:
+            hostname = _string_or_none(hostname) or socket.gethostname()
+            cluster = _string_or_none(cluster) or current_cluster_name()
         return {
             "kind": kind,
             "job_id": _string_or_none(job_id),
             # Canonical operational state used by all filtering/summaries.
             "state": _string_or_none(state),
-            "hostname": _string_or_none(hostname) or socket.gethostname(),
+            "hostname": _string_or_none(hostname),
+            "cluster": _string_or_none(cluster),
             "submitted_at": _string_or_none(submitted_at),
             "started_at": _string_or_none(started_at),
             "completed_at": _string_or_none(completed_at),
@@ -253,11 +266,14 @@ class Collection:
             extra_params=raw_attempt.get("extra_params"),
             regenerated=raw_attempt.get("regenerated"),
             raw_state=raw_attempt.get("raw_state"),
+            cluster=raw_attempt.get("cluster"),
+            stamp=False,
         )
-        if raw_attempt.get("git_branch") is not None:
-            attempt["git_branch"] = raw_attempt.get("git_branch")
-        if raw_attempt.get("git_commit_id") is not None:
-            attempt["git_commit_id"] = raw_attempt.get("git_commit_id")
+        attempt["git_branch"] = raw_attempt.get("git_branch")
+        attempt["git_commit_id"] = raw_attempt.get("git_commit_id")
+        # Keep any extra keys written by newer slurmkit versions or by users.
+        for key, value in raw_attempt.items():
+            attempt.setdefault(key, value)
         return attempt
 
     def _normalize_job(self, raw_job: Dict[str, Any]) -> Dict[str, Any]:
@@ -276,11 +292,14 @@ class Collection:
                 )
             )
 
-        return {
+        job = {
             "job_name": str(raw_job.get("job_name") or normalized_attempts[0].get("job_name") or "unnamed"),
             "parameters": dict(raw_job.get("parameters") or normalized_attempts[0].get("parameters") or {}),
             "attempts": normalized_attempts,
         }
+        for key, value in raw_job.items():
+            job.setdefault(key, value)
+        return job
 
     def primary_attempt(self, job: Dict[str, Any]) -> Dict[str, Any]:
         return job["attempts"][0]
@@ -382,6 +401,7 @@ class Collection:
         attempt_script_path: Optional[Union[str, Path]] = None,
         attempt_parameters: Optional[Dict[str, Any]] = None,
         regenerated: Optional[bool] = None,
+        state: Optional[str] = "PENDING",
     ) -> bool:
         job = self.get_job(job_name)
         if job is None:
@@ -389,6 +409,7 @@ class Collection:
         attempt = self._new_attempt(
             kind="resubmission",
             job_id=job_id,
+            state=state,
             hostname=hostname,
             submitted_at=_now_iso(),
             output_path=output_path,
@@ -410,26 +431,6 @@ class Collection:
                 self._touch()
                 return True
         return False
-
-    def filter_jobs(
-        self,
-        state: Optional[str] = None,
-        hostname: Optional[str] = None,
-        submitted: Optional[bool] = None,
-    ) -> List[Dict[str, Any]]:
-        result = []
-        for job in self._jobs:
-            primary = self.primary_attempt(job)
-            if submitted is not None:
-                is_submitted = primary.get("job_id") is not None
-                if submitted != is_submitted:
-                    continue
-            if hostname is not None and primary.get("hostname") != hostname:
-                continue
-            if state is not None and self._normalize_state(primary.get("state")) != state:
-                continue
-            result.append(job)
-        return result
 
     def _normalize_attempt_mode(self, attempt_mode: str) -> str:
         normalized = str(attempt_mode).strip().lower()
@@ -497,14 +498,19 @@ class Collection:
         state: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         state_filter = None if state is None else str(state).strip().lower()
+        if state_filter == "all":
+            state_filter = None
         if state_filter is not None and state_filter not in {
             JOB_STATE_PENDING,
             JOB_STATE_RUNNING,
             JOB_STATE_COMPLETED,
             JOB_STATE_FAILED,
             JOB_STATE_UNKNOWN,
+            JOB_STATE_NOT_SUBMITTED,
         }:
-            raise ValueError("state must be one of pending/running/completed/failed/unknown")
+            raise ValueError(
+                "state must be one of pending, running, completed, failed, unknown, not_submitted"
+            )
 
         rows: List[Dict[str, Any]] = []
         for job in self._jobs:
@@ -519,7 +525,12 @@ class Collection:
             primary = self.primary_attempt(job)
             effective = resolved["attempt"]
             effective_state = self._normalize_state(effective.get("state"))
-            if state_filter is not None and effective_state != state_filter:
+            if state_filter == JOB_STATE_NOT_SUBMITTED:
+                if effective.get("job_id") is not None:
+                    continue
+            elif state_filter is not None and (
+                effective_state != state_filter or effective.get("job_id") is None
+            ):
                 continue
 
             history = [
@@ -582,41 +593,6 @@ class Collection:
             state = row.get("effective_state", JOB_STATE_UNKNOWN)
             summary[state] = summary.get(state, 0) + 1
         return summary
-
-    def get_submission_groups_summary(self) -> List[Dict[str, Any]]:
-        grouped: Dict[str, Dict[str, Any]] = {}
-        for job in self._jobs:
-            for attempt in job["attempts"][1:]:
-                group = self._normalize_submission_group(attempt.get("submission_group"))
-                if group is None:
-                    continue
-                bucket = grouped.setdefault(
-                    group,
-                    {
-                        "submission_group": group,
-                        "slurm_job_count": 0,
-                        "parent_job_names": set(),
-                        "first_submitted_at": None,
-                        "last_submitted_at": None,
-                    },
-                )
-                bucket["slurm_job_count"] += 1
-                casted_names: Set[str] = bucket["parent_job_names"]
-                casted_names.add(job["job_name"])
-                submitted_at = attempt.get("submitted_at")
-                if submitted_at:
-                    if bucket["first_submitted_at"] is None or submitted_at < bucket["first_submitted_at"]:
-                        bucket["first_submitted_at"] = submitted_at
-                    if bucket["last_submitted_at"] is None or submitted_at > bucket["last_submitted_at"]:
-                        bucket["last_submitted_at"] = submitted_at
-
-        rows = []
-        for values in grouped.values():
-            parent_job_names = values.pop("parent_job_names")
-            values["parent_job_count"] = len(parent_job_names)
-            rows.append(values)
-        rows.sort(key=lambda item: str(item["submission_group"]))
-        return rows
 
     def get_summary(self) -> Dict[str, int]:
         return self.get_effective_summary(attempt_mode="primary")
@@ -767,74 +743,116 @@ class Collection:
             },
         }
 
+    def _refreshable_attempts(self) -> List[tuple]:
+        """(job, attempt) pairs whose job ID belongs to the cluster we can query."""
+        here = current_cluster_name()
+        pairs = []
+        for job in self._jobs:
+            for attempt in job["attempts"]:
+                if not attempt.get("job_id"):
+                    continue
+                cluster = attempt.get("cluster")
+                if here and cluster and cluster != here:
+                    continue  # ran on another cluster; its ID means nothing here
+                pairs.append((job, attempt))
+        return pairs
+
     def refresh_states(self) -> int:
-        job_ids = [
-            str(attempt["job_id"])
-            for job in self._jobs
-            for attempt in job.get("attempts", [])
-            if attempt.get("job_id")
-        ]
-        if not job_ids:
+        """Update attempt states from sacct. Returns the number of state changes.
+
+        Raises:
+            SlurmCommandError / SlurmUnavailableError when sacct cannot be queried.
+        """
+        pairs = self._refreshable_attempts()
+        if not pairs:
             return 0
 
-        # Refresh uses canonical state inference from full sacct rows, not the
-        # legacy parent-only sacct view.
-        info_map = get_canonical_sacct_states(job_ids)
+        # Only attempts that are not settled yet need sacct; terminal states
+        # are final, which keeps refreshes of large finished collections cheap.
+        pending_pairs = [
+            (job, attempt)
+            for job, attempt in pairs
+            if classify_state(attempt.get("state")) not in {JOB_STATE_COMPLETED, JOB_STATE_FAILED}
+            or not attempt.get("completed_at")
+        ]
+        queried_ids = {str(attempt["job_id"]) for _job, attempt in pending_pairs}
+        info_map = get_canonical_sacct_states(sorted(queried_ids)) if queried_ids else {}
         updated = 0
         changed = False
         config = get_config()
         jobs_dir = config.get_path("jobs_dir")
-        for job in self._jobs:
-            for attempt in job["attempts"]:
-                job_id = attempt.get("job_id")
-                if not job_id:
-                    continue
-                job_id_text = str(job_id)
-                if not attempt.get("output_path") and attempt.get("script_path"):
-                    output_path = resolve_job_output_path(
-                        attempt["script_path"],
-                        job_id_text,
-                        job_name=attempt.get("job_name") or job.get("job_name"),
-                        jobs_dir=jobs_dir,
-                        config=config,
-                    )
-                    if output_path is not None:
-                        attempt["output_path"] = str(output_path)
-                        changed = True
-                if job_id_text not in info_map:
-                    continue
-                info = info_map[job_id_text]
-                new_state = info.get("state")
-                if attempt.get("state") != new_state:
-                    attempt["state"] = new_state
+        for job, attempt in pairs:
+            job_id_text = str(attempt["job_id"])
+            if not attempt.get("output_path") and attempt.get("script_path"):
+                output_path = resolve_job_output_path(
+                    attempt["script_path"],
+                    job_id_text,
+                    job_name=attempt.get("job_name") or job.get("job_name"),
+                    jobs_dir=jobs_dir,
+                    config=config,
+                )
+                if output_path is not None:
+                    attempt["output_path"] = str(output_path)
+                    changed = True
+            info = info_map.get(job_id_text)
+            if info is None:
+                # Only when SLURM was asked and has no record (e.g. purged from
+                # accounting) does a done_when marker written by the run stand in
+                # for completion. A state SLURM already reported is never overridden.
+                if (
+                    job_id_text in queried_ids
+                    and classify_state(attempt.get("state")) not in {JOB_STATE_FAILED}
+                    and attempt is job["attempts"][-1]
+                    and job.get("done_path")
+                    and classify_state(attempt.get("state")) != JOB_STATE_COMPLETED
+                    and (Path(config.project_root) / str(job["done_path"])).exists()
+                ):
+                    attempt["state"] = "COMPLETED"
+                    attempt["raw_state"] = {"resolution": {"canonical_state": "COMPLETED", "rule": "done_file"}}
                     updated += 1
                     changed = True
-                # Persist row-level diagnostics alongside canonical state to
-                # support debugging without affecting state-based behavior.
-                raw_state = info.get("raw_state")
-                if attempt.get("raw_state") != raw_state:
-                    attempt["raw_state"] = raw_state
-                    changed = True
-                # Start/end come from the canonical resolver's selected/fallback
-                # row ordering, rather than directly trusting the parent row.
-                if (
-                    info.get("start")
-                    and info["start"] != "Unknown"
-                    and attempt.get("started_at") != info["start"]
-                ):
-                    attempt["started_at"] = info["start"]
-                    changed = True
-                if (
-                    info.get("end")
-                    and info["end"] != "Unknown"
-                    and attempt.get("completed_at") != info["end"]
-                ):
-                    attempt["completed_at"] = info["end"]
+                continue
+            new_state = info.get("state")
+            if attempt.get("state") != new_state:
+                attempt["state"] = new_state
+                updated += 1
+                changed = True
+            raw_state = info.get("raw_state")
+            if attempt.get("raw_state") != raw_state:
+                attempt["raw_state"] = raw_state
+                changed = True
+            for field, key in (("started_at", "start"), ("completed_at", "end")):
+                value = info.get(key)
+                if value and value != "Unknown" and attempt.get(field) != value:
+                    attempt[field] = value
                     changed = True
 
         if changed:
             self._touch()
         return updated
+
+    _STATE_FIELDS = ("state", "raw_state", "started_at", "completed_at", "output_path")
+
+    def merge_states_from(self, other: "Collection") -> None:
+        """Copy SLURM-derived fields from ``other`` onto matching attempts (by job ID)."""
+        by_id = {
+            str(attempt["job_id"]): attempt
+            for job in other.jobs
+            for attempt in job["attempts"]
+            if attempt.get("job_id")
+        }
+        changed = False
+        for job in self._jobs:
+            for attempt in job["attempts"]:
+                source = by_id.get(str(attempt.get("job_id")))
+                if source is None:
+                    continue
+                for field in self._STATE_FIELDS:
+                    if source.get(field) is not None and attempt.get(field) != source.get(field):
+                        attempt[field] = source[field]
+                        changed = True
+        if changed:
+            self._touch()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -847,6 +865,7 @@ class Collection:
             "parameters": self.parameters,
             "generation": self.generation,
             "notifications": self.notifications,
+            **self.extra,
             "jobs": self._jobs,
         }
 
@@ -858,7 +877,7 @@ class Collection:
                 f"Collection schema version {version or 'unknown'} is unsupported. "
                 "Run `slurmkit migrate` to upgrade local collections."
             )
-        return cls(
+        collection = cls(
             name=str(data.get("name", "unnamed")),
             description=str(data.get("description", "")),
             created_at=data.get("created_at"),
@@ -870,6 +889,12 @@ class Collection:
             notifications=data.get("notifications"),
             version=version,
         )
+        # Never stamp this machine's hostname onto a collection loaded from disk.
+        collection.cluster = _string_or_none(data.get("cluster"))
+        for key, value in data.items():
+            if key not in collection.to_dict():
+                collection.extra[key] = value
+        return collection
 
     def __len__(self) -> int:
         return len(self._jobs)
@@ -879,6 +904,73 @@ class Collection:
 
     def __repr__(self) -> str:
         return f"Collection(name={self.name!r}, jobs={len(self._jobs)})"
+
+
+class CollectionNotFoundError(FileNotFoundError):
+    """Raised when a collection name does not exist (message includes a suggestion)."""
+
+    def __init__(self, name: str, suggestion: Optional[str] = None):
+        message = f"Collection '{name}' not found."
+        if suggestion:
+            message += f" Did you mean '{suggestion}'?"
+        message += " Run `slurmkit collections list` to see all collections."
+        super().__init__(message)
+        self.name = name
+        self.suggestion = suggestion
+
+
+@dataclass
+class RefreshResult:
+    """Outcome of refreshing one collection from SLURM."""
+
+    updated: int = 0
+    error: Optional[str] = None
+    unavailable: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def refresh_collection(collection: "Collection") -> RefreshResult:
+    """Refresh states from sacct, turning SLURM errors into a result instead of raising."""
+    try:
+        return RefreshResult(updated=collection.refresh_states())
+    except SlurmUnavailableError as exc:
+        return RefreshResult(error=str(exc), unavailable=True)
+    except SlurmCommandError as exc:
+        return RefreshResult(error=str(exc))
+
+
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_HELD_LOCKS: Dict[str, Dict[str, int]] = {}
+
+
+class CollectionLockTimeout(TimeoutError):
+    """Another slurmkit process held a collection lock for too long."""
+
+
+def _acquire_flock(fd: int, *, timeout: Optional[float], name: str) -> None:
+    if timeout is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise CollectionLockTimeout(
+                    f"Collection '{name}' is locked by another slurmkit process; gave up after {timeout:g}s."
+                ) from None
+            time.sleep(0.05)
+
+
+def _snapshot(collection: "Collection") -> str:
+    return json.dumps(collection.to_dict(), sort_keys=True, default=str)
 
 
 @dataclass
@@ -940,6 +1032,12 @@ class CollectionManager:
     def exists(self, name: str) -> bool:
         return self.get_collection_path(name).exists()
 
+    def _not_found(self, name: str) -> CollectionNotFoundError:
+        import difflib
+
+        matches = difflib.get_close_matches(name, self.list_collections(), n=1, cutoff=0.5)
+        return CollectionNotFoundError(name, matches[0] if matches else None)
+
     def _get_collection_lock_path(self, name: Any) -> Path:
         relative_path = collection_id_to_relative_path(name).with_suffix(".lock")
         path = self.collection_locks_dir / relative_path
@@ -952,26 +1050,84 @@ class CollectionManager:
         return path
 
     @contextmanager
-    def _collection_lock(self, name: Any) -> Iterator[None]:
+    def lock(self, name: Any, *, timeout: Optional[float] = None) -> Iterator[None]:
+        """Hold the collection's exclusive lock (re-entrant within this process).
+
+        Every read-modify-write of a collection goes through this lock, so
+        concurrent slurmkit processes (a refresh, a job's notify trap, a
+        submit) never overwrite each other's updates.
+        """
         lock_path = self._get_collection_lock_path(name)
+        key = str(lock_path.resolve(strict=False))
+        with _LOCK_REGISTRY_GUARD:
+            held = _HELD_LOCKS.get(key)
+            if held is not None and held["thread"] == threading.get_ident():
+                held["depth"] += 1
+                reentered = True
+            else:
+                reentered = False
+        if reentered:
+            try:
+                yield
+            finally:
+                with _LOCK_REGISTRY_GUARD:
+                    _HELD_LOCKS[key]["depth"] -= 1
+            return
+
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
+            _acquire_flock(fd, timeout=timeout, name=self.normalize_name(name))
+            with _LOCK_REGISTRY_GUARD:
+                _HELD_LOCKS[key] = {"depth": 1, "thread": threading.get_ident()}
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                yield
             finally:
-                os.close(fd)
+                with _LOCK_REGISTRY_GUARD:
+                    _HELD_LOCKS.pop(key, None)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    # Backwards-compatible private alias.
+    _collection_lock = lock
+
+    @contextmanager
+    def transaction(
+        self,
+        name: str,
+        *,
+        create: bool = False,
+        description: str = "",
+        timeout: Optional[float] = None,
+    ) -> Iterator[Collection]:
+        """Lock, load, yield the collection, then save it if it changed.
+
+        Use this for every read-modify-write::
+
+            with manager.transaction("exp1") as collection:
+                collection.refresh_states()
+        """
+        canonical_name = self.normalize_name(name)
+        with self.lock(canonical_name, timeout=timeout):
+            if self.exists(canonical_name):
+                collection = self.load(canonical_name)
+            elif create:
+                collection = Collection(name=canonical_name, description=description)
+            else:
+                raise self._not_found(canonical_name)
+            before = _snapshot(collection)
+            yield collection
+            if not self.exists(canonical_name) or _snapshot(collection) != before:
+                self.save(collection)
 
     def load(self, name: str) -> Collection:
         canonical_name = self.normalize_name(name)
         path = self.get_collection_path(canonical_name)
         if not path.exists():
-            raise FileNotFoundError(f"Collection not found: {canonical_name}")
+            raise self._not_found(canonical_name)
         with open(path, "r", encoding="utf-8") as handle:
-            data = yaml.safe_load(handle) or {}
+            data = yaml.load(handle, Loader=_YamlLoader) or {}
         collection = Collection.from_dict(data)
         collection.name = canonical_name
         return collection
@@ -982,7 +1138,7 @@ class CollectionManager:
         path = self.get_collection_path(collection.name)
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        with self._collection_lock(collection.name):
+        with self.lock(collection.name):
             self._atomic_write_collection(path, collection)
         return path
 
@@ -1003,6 +1159,7 @@ class CollectionManager:
                 yaml.dump(
                     collection.to_dict(),
                     handle,
+                    Dumper=_YamlDumper,
                     default_flow_style=False,
                     sort_keys=False,
                     allow_unicode=True,
@@ -1159,17 +1316,3 @@ def get_collection_manager(
     config: Optional[Config] = None,
 ) -> CollectionManager:
     return CollectionManager(collections_dir=collections_dir, config=config)
-
-
-def load_collection(
-    name: str,
-    collections_dir: Optional[Union[str, Path]] = None,
-) -> Collection:
-    return get_collection_manager(collections_dir=collections_dir).load(name)
-
-
-def save_collection(
-    collection: Collection,
-    collections_dir: Optional[Union[str, Path]] = None,
-) -> Path:
-    return get_collection_manager(collections_dir=collections_dir).save(collection)

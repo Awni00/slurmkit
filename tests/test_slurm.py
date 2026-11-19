@@ -7,42 +7,16 @@ from types import SimpleNamespace
 import pytest
 
 from slurmkit.slurm import (
+    SlurmUnavailableError,
+    classify_state,
+    find_job_output,
     get_active_queue_timing,
     get_canonical_sacct_states,
-    get_pending_jobs,
     parse_slurm_duration_to_seconds,
-    parse_elapsed_to_seconds,
-    parse_timestamp,
-    match_output_pattern,
     resolve_job_output_path,
-    _try_match_pattern,
+    run_command,
+    _expand_slurm_filename_tokens,
 )
-
-
-class TestParseElapsedToSeconds:
-    """Tests for parse_elapsed_to_seconds function."""
-
-    def test_minutes_seconds(self):
-        """Test parsing MM:SS format."""
-        assert parse_elapsed_to_seconds("05:30") == 330
-        assert parse_elapsed_to_seconds("00:45") == 45
-
-    def test_hours_minutes_seconds(self):
-        """Test parsing HH:MM:SS format."""
-        assert parse_elapsed_to_seconds("01:30:00") == 5400
-        assert parse_elapsed_to_seconds("02:15:30") == 8130
-
-    def test_days_hours_minutes_seconds(self):
-        """Test parsing D-HH:MM:SS format."""
-        assert parse_elapsed_to_seconds("1-00:00:00") == 86400
-        assert parse_elapsed_to_seconds("2-12:30:00") == 2 * 86400 + 12 * 3600 + 30 * 60
-
-    def test_invalid_returns_negative(self):
-        """Test that invalid input returns -1."""
-        assert parse_elapsed_to_seconds("") == -1
-        assert parse_elapsed_to_seconds("N/A") == -1
-        assert parse_elapsed_to_seconds("UNKNOWN") == -1
-        assert parse_elapsed_to_seconds("invalid") == -1
 
 
 class TestParseSlurmDurationToSeconds:
@@ -59,127 +33,6 @@ class TestParseSlurmDurationToSeconds:
         assert parse_slurm_duration_to_seconds("UNKNOWN") is None
         assert parse_slurm_duration_to_seconds("UNLIMITED") is None
         assert parse_slurm_duration_to_seconds("invalid") is None
-
-
-class TestParseTimestamp:
-    """Tests for parse_timestamp function."""
-
-    def test_valid_timestamp(self):
-        """Test parsing valid ISO timestamp."""
-        dt = parse_timestamp("2025-01-15T14:30:00")
-        assert dt is not None
-        assert dt.year == 2025
-        assert dt.month == 1
-        assert dt.day == 15
-        assert dt.hour == 14
-        assert dt.minute == 30
-
-    def test_invalid_returns_none(self):
-        """Test that invalid input returns None."""
-        assert parse_timestamp("") is None
-        assert parse_timestamp("N/A") is None
-        assert parse_timestamp("invalid") is None
-
-
-class TestTryMatchPattern:
-    """Tests for _try_match_pattern function."""
-
-    def test_simple_pattern(self):
-        """Test matching simple job_name.job_id.out pattern."""
-        result = _try_match_pattern(
-            "train_model.12345678.out",
-            "{job_name}.{job_id}.out"
-        )
-        assert result is not None
-        assert result[0] == "train_model"
-        assert result[1] == "12345678"
-
-    def test_pattern_with_wildcard(self):
-        """Test matching pattern with wildcard."""
-        result = _try_match_pattern(
-            "train_model.12345678.node01.out",
-            "{job_name}.{job_id}.*.out"
-        )
-        assert result is not None
-        assert result[0] == "train_model"
-        assert result[1] == "12345678"
-
-    def test_slurm_default_pattern(self):
-        """Test matching slurm-{job_id}.out pattern."""
-        result = _try_match_pattern(
-            "slurm-12345678.out",
-            "slurm-{job_id}.out"
-        )
-        assert result is not None
-        # job_name is captured as "slurm" in this case
-        assert result[1] == "12345678"
-
-    def test_array_job_id(self):
-        """Test matching array job ID with underscore."""
-        result = _try_match_pattern(
-            "train_model.12345_10.out",
-            "{job_name}.{job_id}.out"
-        )
-        assert result is not None
-        assert result[0] == "train_model"
-        assert result[1] == "12345_10"
-
-    def test_no_match(self):
-        """Test that non-matching filename returns None."""
-        result = _try_match_pattern(
-            "random_file.txt",
-            "{job_name}.{job_id}.out"
-        )
-        assert result is None
-
-    def test_complex_job_name(self):
-        """Test matching job name with underscores and dots."""
-        result = _try_match_pattern(
-            "train_lr0.01_bs32.12345678.out",
-            "{job_name}.{job_id}.out"
-        )
-        assert result is not None
-        assert result[0] == "train_lr0.01_bs32"
-        assert result[1] == "12345678"
-
-
-class TestMatchOutputPattern:
-    """Tests for match_output_pattern function."""
-
-    def test_matches_first_pattern(self):
-        """Test that first matching pattern is used."""
-        # This test depends on config, so we use a mock
-        from unittest.mock import MagicMock
-        mock_config = MagicMock()
-        mock_config.get_output_patterns.return_value = [
-            "{job_name}.{job_id}.out",
-            "slurm-{job_id}.out",
-        ]
-
-        result = match_output_pattern(
-            "train.12345.out",
-            patterns=["{job_name}.{job_id}.out", "slurm-{job_id}.out"],
-        )
-        assert result is not None
-        assert result[0] == "train"
-        assert result[1] == "12345"
-
-    def test_fallback_to_later_pattern(self):
-        """Test that later patterns are tried if earlier don't match."""
-        result = match_output_pattern(
-            "slurm-12345.out",
-            patterns=["{job_name}.{job_id}.out", "slurm-{job_id}.out"],
-        )
-        assert result is not None
-        assert result[1] == "12345"
-
-    def test_no_match_returns_none(self):
-        """Test that None is returned if no pattern matches."""
-        result = match_output_pattern(
-            "random.txt",
-            patterns=["{job_name}.{job_id}.out"],
-        )
-        assert result is None
 
 
 class TestFindJobOutput:
@@ -239,8 +92,10 @@ class TestResolveJobOutputPath:
         script = tmp_path / "array.job"
         script.write_text("#!/bin/bash\n#SBATCH -o logs/%x.%A_%a.out\n", encoding="utf-8")
 
-        output_path = resolve_job_output_path(script, "12345_7", job_name="sweep")
+        config = SimpleNamespace(project_root=tmp_path, get_output_patterns=lambda: [], get_path=lambda _k: None)
+        output_path = resolve_job_output_path(script, "12345_7", job_name="sweep", config=config)
 
+        # Relative --output paths resolve against the project root (the submit cwd).
         assert output_path == tmp_path / "logs" / "sweep.12345_7.out"
 
     def test_falls_back_to_existing_output_file(self, tmp_path):
@@ -255,21 +110,6 @@ class TestResolveJobOutputPath:
         output_path = resolve_job_output_path(script, "9001", jobs_dir=jobs_dir)
 
         assert output_path == output_file
-
-
-def test_get_pending_jobs_preserves_dot_suffixes(monkeypatch):
-    """Pending job names should preserve dotted suffixes like `.resubmit-1`."""
-    from slurmkit import slurm
-
-    fake_output = "123|train.resubmit-1|PENDING|N/A\n"
-    monkeypatch.setattr(
-        slurm,
-        "run_command",
-        lambda _cmd: SimpleNamespace(stdout=fake_output),
-    )
-
-    pending = get_pending_jobs()
-    assert pending[0]["job_name"] == "train.resubmit-1"
 
 
 def test_get_active_queue_timing_parses_running_job(monkeypatch):
@@ -444,7 +284,7 @@ def test_canonical_state_cancelled_preemption_and_timeout_reason(monkeypatch):
 
     result = get_canonical_sacct_states(["500", "501"])
     assert result["500"]["state"] == "PREEMPTED"
-    assert result["500"]["raw_state"]["resolution"]["rule"] == "batch_cancelled_preempted"
+    assert result["500"]["raw_state"]["resolution"]["rule"] == "batch_cancelled_parent_preempted"
     assert result["501"]["state"] == "TIMEOUT"
     assert result["501"]["raw_state"]["resolution"]["rule"] == "batch_cancelled_timeout"
 
@@ -516,3 +356,66 @@ def test_canonical_state_resolves_when_parent_row_missing(monkeypatch):
     result = get_canonical_sacct_states(["910"])
     assert result["910"]["state"] == "COMPLETED"
     assert result["910"]["raw_state"]["rows"]["parent"] is None
+
+
+def test_timeout_parent_wins_over_cancelled_batch(monkeypatch):
+    """Real sacct output for a job killed at its time limit."""
+    _mock_sacct_rows(
+        monkeypatch,
+        (
+            "950|TIMEOUT|0:0|0:0|TimeLimit|2026-04-05T10:00:00|2026-04-05T14:00:01\n"
+            "950.batch|CANCELLED|0:15|0:0||2026-04-05T10:00:00|2026-04-05T14:00:02\n"
+            "950.extern|COMPLETED|0:0|0:0||2026-04-05T10:00:00|2026-04-05T14:00:01\n"
+            "951|NODE_FAIL|0:0|0:0||2026-04-05T10:00:00|2026-04-05T10:30:00\n"
+            "951.batch|CANCELLED|0:15|0:0||2026-04-05T10:00:00|2026-04-05T10:30:00\n"
+            "952|OUT_OF_MEMORY|0:125|0:0||2026-04-05T10:00:00|2026-04-05T10:30:00\n"
+            "952.batch|CANCELLED|0:9|0:0||2026-04-05T10:00:00|2026-04-05T10:30:00\n"
+        ),
+    )
+
+    result = get_canonical_sacct_states(["950", "951", "952"])
+    assert result["950"]["state"] == "TIMEOUT"
+    assert result["950"]["raw_state"]["resolution"]["rule"] == "batch_cancelled_parent_timeout"
+    assert result["951"]["state"] == "NODE_FAIL"
+    assert result["952"]["state"] == "OUT_OF_MEMORY"
+    assert "all_rows" not in result["950"]["raw_state"]
+
+
+def test_classify_state_maps_raw_tokens():
+    assert classify_state("COMPLETED") == "completed"
+    assert classify_state("CANCELLED by 1234") == "failed"
+    assert classify_state("TIMEOUT") == "failed"
+    assert classify_state("DEADLINE") == "failed"
+    assert classify_state("COMPLETING") == "running"
+    assert classify_state("REQUEUED") == "pending"
+    assert classify_state(None) == "unknown"
+    assert classify_state("") == "unknown"
+    assert classify_state("SOMETHING_NEW") == "unknown"
+
+
+def test_run_command_missing_binary_raises():
+    with pytest.raises(SlurmUnavailableError):
+        run_command(["slurmkit-definitely-not-a-binary"])
+
+
+def test_find_job_output_matches_whole_job_id_only(tmp_path):
+    jobs_dir = tmp_path / "jobs"
+    (jobs_dir / "logs").mkdir(parents=True)
+    (jobs_dir / "logs" / "train.41234.out").write_text("other job")
+    (jobs_dir / "logs" / "train.1234.out").write_text("this job")
+    (jobs_dir / "logs" / "eval.12345.out").write_text("other job")
+    config = SimpleNamespace(
+        get_output_patterns=lambda: ["{job_name}.{job_id}.out", "slurm-{job_id}.out"],
+        get_path=lambda _key: jobs_dir,
+    )
+
+    matches = find_job_output("1234", jobs_dir, config)
+
+    assert [path.name for path in matches] == ["train.1234.out"]
+
+
+def test_expand_tokens_supports_padding_and_unknown_tokens():
+    assert _expand_slurm_filename_tokens("x.%8j.out", job_id="1234", job_name="x") == "x.00001234.out"
+    assert _expand_slurm_filename_tokens("%x_%A_%a.out", job_id="77_3", job_name="sweep") == "sweep_77_3.out"
+    assert _expand_slurm_filename_tokens("%N.%j.out", job_id="5", job_name="x") is None
+    assert _expand_slurm_filename_tokens("100%%.%j", job_id="5", job_name="x") == "100%.5"

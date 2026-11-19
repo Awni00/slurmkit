@@ -15,25 +15,23 @@ Python data structures for easy manipulation.
 
 from __future__ import annotations
 
-import fnmatch
 import getpass
+import os
 import re
 import shlex
 import subprocess
-import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from slurmkit.config import JOB_LOGS_SUBDIR, JOB_SCRIPTS_SUBDIR, Config, get_config
+from slurmkit.config import Config, get_config
 
 
 # =============================================================================
 # Constants
 # =============================================================================
 
-# Default fields to query from sacct
-DEFAULT_SACCT_FIELDS = ["JobID", "State", "Elapsed", "Start", "End", "ExitCode"]
 CANONICAL_SACCT_FIELDS = [
     "JobID",
     "State",
@@ -51,11 +49,64 @@ CANONICAL_SACCT_FIELDS = [
 # Identity: JobName, User, Account, Partition, QOS
 # Other: NodeList, WorkDir, Comment, Cluster
 
-# Job states that indicate completion
+# Raw SLURM states grouped into slurmkit's five canonical categories.
 COMPLETED_STATES = {"COMPLETED"}
-FAILED_STATES = {"FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"}
-RUNNING_STATES = {"RUNNING", "COMPLETING"}
-PENDING_STATES = {"PENDING", "REQUEUED", "SUSPENDED"}
+FAILED_STATES = {
+    "FAILED",
+    "CANCELLED",
+    "TIMEOUT",
+    "NODE_FAIL",
+    "PREEMPTED",
+    "OUT_OF_MEMORY",
+    "DEADLINE",
+    "BOOT_FAIL",
+}
+RUNNING_STATES = {"RUNNING", "COMPLETING", "CONFIGURING", "STAGE_OUT", "SIGNALING"}
+PENDING_STATES = {"PENDING", "REQUEUED", "SUSPENDED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING"}
+
+# Terminal parent states that are more specific than the CANCELLED that SLURM
+# records on the .batch step when it kills a job (time limit, node failure, ...).
+_PARENT_OVERRIDES_CANCELLED = {"TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "DEADLINE", "BOOT_FAIL", "PREEMPTED"}
+
+STATE_PENDING = "pending"
+STATE_RUNNING = "running"
+STATE_COMPLETED = "completed"
+STATE_FAILED = "failed"
+STATE_UNKNOWN = "unknown"
+CANONICAL_STATES = (STATE_PENDING, STATE_RUNNING, STATE_COMPLETED, STATE_FAILED, STATE_UNKNOWN)
+
+DEFAULT_COMMAND_TIMEOUT = 60
+
+
+class SlurmCommandError(RuntimeError):
+    """A SLURM command could not be run or did not finish in time."""
+
+    def __init__(self, message: str, *, command: Optional[List[str]] = None):
+        super().__init__(message)
+        self.command = command
+
+
+class SlurmUnavailableError(SlurmCommandError):
+    """A SLURM binary (sacct, squeue, sbatch, ...) is not installed or not on PATH."""
+
+
+def classify_state(state: Optional[str]) -> str:
+    """Map a raw SLURM state (e.g. 'TIMEOUT', 'CANCELLED by 123') to a canonical category."""
+    if state is None:
+        return STATE_UNKNOWN
+    text = str(state).strip().upper()
+    if not text:
+        return STATE_UNKNOWN
+    token = text.split()[0].rstrip("+")
+    if token in COMPLETED_STATES:
+        return STATE_COMPLETED
+    if token in FAILED_STATES:
+        return STATE_FAILED
+    if token in RUNNING_STATES:
+        return STATE_RUNNING
+    if token in PENDING_STATES:
+        return STATE_PENDING
+    return STATE_UNKNOWN
 _UNKNOWN_SACCT_VALUES = {"", "UNKNOWN", "N/A", "(NULL)"}
 
 
@@ -63,137 +114,94 @@ _UNKNOWN_SACCT_VALUES = {"", "UNKNOWN", "N/A", "(NULL)"}
 # Command Execution
 # =============================================================================
 
+@lru_cache(maxsize=None)
+def _detect_cluster_name() -> Optional[str]:
+    env_value = os.environ.get("SLURM_CLUSTER_NAME", "").strip()
+    if env_value:
+        return env_value
+    try:
+        result = run_command(["scontrol", "show", "config"], timeout=10)
+    except SlurmCommandError:
+        return None
+    match = re.search(r"^\s*ClusterName\s*=\s*(\S+)", result.stdout or "", re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def current_cluster_name(config: Optional[Config] = None) -> Optional[str]:
+    """Name of the SLURM cluster this process talks to (None if unknown).
+
+    Order: config ``slurm.cluster_name``, ``$SLURM_CLUSTER_NAME``, then
+    ``scontrol show config``. Login-node hostnames are deliberately not used,
+    since one cluster usually has several login nodes.
+    """
+    try:
+        configured = (config or get_config()).get("slurm.cluster_name")
+    except Exception:
+        configured = None
+    if configured:
+        return str(configured).strip() or None
+    return _detect_cluster_name()
+
+
+def _command_timeout() -> Optional[float]:
+    try:
+        value = get_config().get("slurm.command_timeout", DEFAULT_COMMAND_TIMEOUT)
+    except Exception:
+        value = DEFAULT_COMMAND_TIMEOUT
+    if value in (None, 0, "0"):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(DEFAULT_COMMAND_TIMEOUT)
+
+
 def run_command(
     cmd: List[str],
     check: bool = False,
     capture_output: bool = True,
+    timeout: Optional[float] = None,
+    cwd: Optional[Union[str, Path]] = None,
 ) -> subprocess.CompletedProcess:
     """
-    Run a shell command and return the result.
+    Run a SLURM command and return the result.
 
     Args:
         cmd: Command and arguments as a list.
         check: If True, raise CalledProcessError on non-zero exit.
         capture_output: If True, capture stdout and stderr.
+        timeout: Seconds before giving up (default: config ``slurm.command_timeout``, 60).
+        cwd: Working directory for the command.
 
-    Returns:
-        CompletedProcess object with stdout, stderr, and returncode.
+    Raises:
+        SlurmUnavailableError: the binary is not installed.
+        SlurmCommandError: the command timed out.
     """
-    return subprocess.run(
-        cmd,
-        check=check,
-        capture_output=capture_output,
-        text=True,
-    )
+    effective_timeout = _command_timeout() if timeout is None else timeout
+    try:
+        return subprocess.run(
+            cmd,
+            check=check,
+            capture_output=capture_output,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(cwd) if cwd is not None else None,
+        )
+    except FileNotFoundError as exc:
+        raise SlurmUnavailableError(
+            f"'{cmd[0]}' not found. Is SLURM installed and on PATH?",
+            command=cmd,
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SlurmCommandError(
+            f"'{cmd[0]}' did not respond within {effective_timeout:g}s.",
+            command=cmd,
+        ) from exc
 
 
 # =============================================================================
 # sacct Functions
 # =============================================================================
-
-# NOTE: Compatibility boundary
-# get_sacct_info() intentionally keeps the legacy parent-row-only contract.
-# New canonical state inference lives in get_canonical_sacct_states().
-def get_sacct_info(
-    job_ids: Union[str, List[str]],
-    fields: Optional[List[str]] = None,
-) -> Dict[str, Dict[str, str]]:
-    """
-    Query sacct for job metadata.
-
-    Queries the SLURM accounting database for information about completed
-    or running jobs. Results are filtered to exclude job steps (e.g., .batch,
-    .extern) and only return the main job entry.
-
-    Args:
-        job_ids: Single job ID or list of job IDs to query.
-        fields: List of sacct fields to retrieve. Defaults to DEFAULT_SACCT_FIELDS.
-            Common fields: State, Elapsed, Start, End, ExitCode, AllocCPUS,
-            ReqMem, NodeList, Partition. Run `sacct --helpformat` for full list.
-
-    Returns:
-        Dictionary mapping JobID to a dict of field values.
-        Returns empty dict if sacct is not available or no jobs found.
-
-    Example:
-        >>> info = get_sacct_info(["12345", "12346"])
-        >>> info["12345"]["State"]
-        'COMPLETED'
-        >>> info["12345"]["Elapsed"]
-        '01:23:45'
-    """
-    # Normalize to list
-    if isinstance(job_ids, str):
-        job_ids = [job_ids]
-
-    if not job_ids:
-        return {}
-
-    if fields is None:
-        fields = DEFAULT_SACCT_FIELDS.copy()
-
-    # Ensure JobID is always first
-    if "JobID" not in fields:
-        fields = ["JobID"] + list(fields)
-
-    # Build sacct command
-    # --parsable2 gives pipe-delimited output without trailing delimiter
-    cmd = [
-        "sacct",
-        "-j", ",".join(job_ids),
-        f"--format={','.join(fields)}",
-        "--parsable2",
-        "--noheader",
-    ]
-
-    try:
-        result = run_command(cmd)
-        info_map = {}
-
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-
-            parts = line.strip().split("|")
-            if len(parts) < len(fields):
-                continue
-
-            job_id_raw = parts[0]
-
-            # Filter out job steps (e.g., 12345.batch, 12345.extern)
-            # We only want the main job entry which has no dots
-            # (array jobs use underscore: 12345_1, 12345_2, etc.)
-            if "." not in job_id_raw:
-                info_map[job_id_raw] = {
-                    field: parts[i] for i, field in enumerate(fields)
-                }
-
-        return info_map
-
-    except FileNotFoundError:
-        print("Error: sacct command not found. Is SLURM installed?", file=sys.stderr)
-        return {}
-
-
-def get_job_status(job_ids: Union[str, List[str]]) -> Dict[str, str]:
-    """
-    Get the state of one or more jobs.
-
-    Convenience wrapper around get_sacct_info that returns only job states.
-
-    Args:
-        job_ids: Single job ID or list of job IDs.
-
-    Returns:
-        Dictionary mapping JobID to State string.
-
-    Example:
-        >>> get_job_status(["12345", "12346"])
-        {'12345': 'COMPLETED', '12346': 'FAILED'}
-    """
-    info = get_sacct_info(job_ids, fields=["JobID", "State"])
-    return {jid: data.get("State", "UNKNOWN") for jid, data in info.items()}
-
 
 def _is_known_sacct_value(value: Optional[str]) -> bool:
     if value is None:
@@ -271,20 +279,16 @@ def _query_sacct_rows(
         "--noheader",
     ]
 
-    try:
-        result = run_command(cmd)
-        rows: List[Dict[str, str]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            parts = line.strip().split("|")
-            if len(parts) < len(fields):
-                continue
-            rows.append({field: parts[i] for i, field in enumerate(fields)})
-        return rows
-    except FileNotFoundError:
-        print("Error: sacct command not found. Is SLURM installed?", file=sys.stderr)
-        return []
+    result = run_command(cmd)
+    rows: List[Dict[str, str]] = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.strip().split("|")
+        if len(parts) < len(fields):
+            continue
+        rows.append({field: parts[i] for i, field in enumerate(fields)})
+    return rows
 
 
 def _row_preference_key(row: Dict[str, str], index: int) -> Tuple[int, str, int, str, int]:
@@ -351,12 +355,16 @@ def _resolve_terminal_state(
             return "FAILED", "completed_nonzero_exit"
         return "UNKNOWN", "completed_exit_unknown"
 
-    if base_state in {"TIMEOUT", "OUT_OF_MEMORY", "PREEMPTED", "FAILED", "NODE_FAIL"}:
+    if base_state in FAILED_STATES and base_state != "CANCELLED":
         return base_state, f"terminal_{base_state.lower()}"
 
     if base_state == "CANCELLED":
-        # CANCELLED is ambiguous; reclassify with parent/reason context when possible.
-        if parent_base == "PREEMPTED" or _reason_indicates_preemption(merged_reason):
+        # CANCELLED is ambiguous: when SLURM kills a job for its time limit (or a
+        # node failure, OOM, ...) the .batch step says CANCELLED while the parent
+        # row carries the real cause.
+        if parent_base in _PARENT_OVERRIDES_CANCELLED:
+            return parent_base, f"cancelled_parent_{parent_base.lower()}"
+        if _reason_indicates_preemption(merged_reason):
             return "PREEMPTED", "cancelled_preempted"
         if _reason_indicates_timeout(merged_reason):
             return "TIMEOUT", "cancelled_timeout"
@@ -462,15 +470,11 @@ def _resolve_canonical_state_for_rows(parent_job_id: str, rows: List[Dict[str, s
                 "parent": _row_to_raw_state_entry(parent_row),
                 "batch": _row_to_raw_state_entry(batch_row),
                 "extern": _row_to_raw_state_entry(extern_row),
-                "others": [_row_to_raw_state_entry(row) for row in other_rows],
             },
-            "all_rows": [_row_to_raw_state_entry(row) for row in rows],
             "resolution": {
                 "canonical_state": canonical_state,
                 "rule": resolution_rule,
                 "used_row": resolution_used_row,
-                "live_rows": [str(row.get("JobID") or "") for row in live_rows],
-                "queue_rows": [str(row.get("JobID") or "") for row in queue_rows],
             },
         },
     }
@@ -518,69 +522,6 @@ def get_canonical_sacct_states(job_ids: Union[str, List[str]]) -> Dict[str, Dict
 # =============================================================================
 # squeue Functions
 # =============================================================================
-
-def get_pending_jobs(user: Optional[str] = None) -> List[Dict[str, str]]:
-    """
-    Query squeue for currently pending or running jobs.
-
-    Args:
-        user: Username to filter jobs. If None, uses current user (--me).
-
-    Returns:
-        List of dicts with keys: 'job_id', 'job_name', 'state', 'wait_time'.
-        wait_time is formatted as human-readable string for pending jobs.
-
-    Example:
-        >>> pending = get_pending_jobs()
-        >>> pending[0]
-        {'job_id': '12345', 'job_name': 'train_model', 'state': 'PENDING', 'wait_time': '2h 30m'}
-    """
-    # Build squeue command
-    # --start shows estimated start time for pending jobs
-    # Format: job_id|job_name|state|start_time
-    cmd = ["squeue", "--start", "--format=%i|%j|%T|%S", "--noheader"]
-
-    if user:
-        cmd.extend(["-u", user])
-    else:
-        cmd.append("--me")
-
-    try:
-        result = run_command(cmd)
-        pending_jobs = []
-        now = datetime.now()
-
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-
-            parts = line.strip().split("|")
-            if len(parts) < 4:
-                continue
-
-            job_id, job_name, state, start_time_str = parts[:4]
-
-            job_info = {
-                "job_id": job_id,
-                "job_name": job_name,
-                "state": state,
-            }
-
-            # Calculate wait time for pending jobs
-            if state == "PENDING" and start_time_str not in ("N/A", "Unknown"):
-                wait_time = _parse_wait_time(start_time_str, now)
-                job_info["wait_time"] = wait_time
-            elif state == "PENDING":
-                job_info["wait_time"] = "N/A"
-
-            pending_jobs.append(job_info)
-
-        return pending_jobs
-
-    except FileNotFoundError:
-        print("Error: squeue command not found. Is SLURM installed?", file=sys.stderr)
-        return []
-
 
 def parse_slurm_duration_to_seconds(value: Optional[str]) -> Optional[int]:
     """
@@ -661,11 +602,7 @@ def get_active_queue_timing(
     else:
         cmd.append("--me")
 
-    try:
-        result = run_command(cmd)
-    except FileNotFoundError:
-        print("Error: squeue command not found. Is SLURM installed?", file=sys.stderr)
-        return {}
+    result = run_command(cmd)
 
     timing_map: Dict[str, Dict[str, Any]] = {}
     for line in result.stdout.splitlines():
@@ -698,163 +635,19 @@ def get_active_queue_timing(
     return timing_map
 
 
-def _parse_wait_time(start_time_str: str, now: datetime) -> str:
-    """
-    Parse estimated start time and format as wait time string.
-
-    Args:
-        start_time_str: ISO format timestamp from squeue (YYYY-MM-DDTHH:MM:SS).
-        now: Current datetime for calculating wait duration.
-
-    Returns:
-        Human-readable wait time string (e.g., "2d 5h 30m").
-    """
-    try:
-        start_time = datetime.strptime(start_time_str, "%Y-%m-%dT%H:%M:%S")
-        wait_delta = start_time - now
-        total_seconds = int(wait_delta.total_seconds())
-
-        if total_seconds < 0:
-            return "Starting soon"
-
-        days, remainder = divmod(total_seconds, 86400)
-        hours, remainder = divmod(remainder, 3600)
-        minutes, _ = divmod(remainder, 60)
-
-        parts = []
-        if days > 0:
-            parts.append(f"{days}d")
-        if hours > 0:
-            parts.append(f"{hours}h")
-        if minutes > 0 or not parts:
-            parts.append(f"{minutes}m")
-
-        return " ".join(parts)
-
-    except ValueError:
-        return "Unknown"
-
-
 # =============================================================================
-# scontrol Functions
+# Job Output Files
 # =============================================================================
 
-def get_job_script_path(job_id: str) -> Optional[Path]:
-    """
-    Get the script path for a job using scontrol.
-
-    This only works for jobs that are still in SLURM's active job table
-    (typically running or recently completed jobs).
-
-    Args:
-        job_id: SLURM job ID.
-
-    Returns:
-        Path to the job script, or None if not found.
-    """
-    cmd = ["scontrol", "show", "job", job_id]
-
-    try:
-        result = run_command(cmd)
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-
-        # Parse key=value output
-        for token in result.stdout.split():
-            if "=" not in token:
-                continue
-            key, value = token.split("=", 1)
-            if key in ("Command", "BatchScript"):
-                if value and value not in ("(null)", "Unknown"):
-                    return Path(value)
-
-        return None
-
-    except FileNotFoundError:
-        return None
-
-
-# =============================================================================
-# Job Output File Functions
-# =============================================================================
-
-def find_job_output(
-    job_id: str,
-    jobs_dir: Optional[Path] = None,
-    config: Optional[Config] = None,
-) -> List[Path]:
-    """
-    Find job output files matching a job ID.
-
-    Searches for .out files containing the job ID in their filename,
-    using configured output patterns to match files.
-
-    Args:
-        job_id: SLURM job ID to search for.
-        jobs_dir: Directory to search in. If None, uses config's jobs_dir.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        List of matching file paths, sorted by modification time (newest first).
-
-    Example:
-        >>> outputs = find_job_output("12345")
-        >>> outputs[0]
-        PosixPath('jobs/exp1/logs/train_model.12345.out')
-    """
-    if config is None:
-        config = get_config()
-
-    if jobs_dir is None:
-        jobs_dir = config.get_path("jobs_dir")
-
-    if jobs_dir is None or not jobs_dir.exists():
-        return []
-
-    # Search for files containing the job ID
-    # Use glob pattern that matches the ID anywhere in the filename
-    pattern = f"**/*{job_id}*.out"
-    matches = list(jobs_dir.glob(pattern))
-
-    # Sort by modification time (newest first)
-    matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-
-    return matches
-
-
-def _extract_output_directive(script_path: Path) -> Optional[str]:
-    """Read a job script and return the configured SLURM output pattern."""
-    try:
-        lines = script_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped.startswith("#SBATCH"):
-            continue
-        directive = stripped[len("#SBATCH"):].strip()
-        if not directive:
-            continue
-
-        if directive.startswith("--output="):
-            return directive.split("=", 1)[1].strip().strip("'\"")
-        if directive.startswith("-o") and len(directive) > 2 and not directive[2].isspace():
-            return directive[2:].strip().strip("'\"")
-
-        try:
-            parts = shlex.split(directive)
-        except ValueError:
-            parts = directive.split()
-        for index, part in enumerate(parts):
-            if part in {"--output", "-o"} and index + 1 < len(parts):
-                return parts[index + 1].strip().strip("'\"")
-
-    return None
+_TOKEN_RE = re.compile(r"%(\d*)([%A-Za-z])")
 
 
 def _expand_slurm_filename_tokens(pattern: str, *, job_id: str, job_name: Optional[str]) -> Optional[str]:
-    """Best-effort expansion of common SLURM filename tokens."""
+    """Expand SLURM filename tokens (%j, %x, %A, %a, %u, %4j, ...).
+
+    Returns None when the pattern uses a token whose value is not known after
+    the fact (e.g. %N node name, %t task id).
+    """
     array_job_id = job_id
     array_task_id: Optional[str] = None
     if "_" in job_id:
@@ -868,29 +661,104 @@ def _expand_slurm_filename_tokens(pattern: str, *, job_id: str, job_name: Option
         "x": job_name,
         "u": getpass.getuser(),
     }
+    unknown = False
 
-    result: List[str] = []
-    index = 0
-    while index < len(pattern):
-        char = pattern[index]
-        if char != "%" or index + 1 >= len(pattern):
-            result.append(char)
-            index += 1
-            continue
-
-        token = pattern[index + 1]
+    def _sub(match: "re.Match[str]") -> str:
+        nonlocal unknown
+        width, token = match.group(1), match.group(2)
         if token == "%":
-            result.append("%")
-            index += 2
-            continue
-
+            return "%"
         value = values.get(token)
         if value is None:
-            return None
-        result.append(str(value))
-        index += 2
+            unknown = True
+            return ""
+        text = str(value)
+        if width and text.isdigit():
+            text = text.zfill(int(width))
+        return text
 
-    return "".join(result)
+    expanded = _TOKEN_RE.sub(_sub, pattern)
+    return None if unknown else expanded
+
+
+def _extract_output_directive(script_path: Path) -> Optional[str]:
+    """Return the ``#SBATCH --output``/``-o`` value of a job script, if any."""
+    try:
+        lines = script_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("#SBATCH"):
+            continue
+        directive = stripped[len("#SBATCH"):].strip()
+        if not directive:
+            continue
+        if directive.startswith("--output="):
+            return directive.split("=", 1)[1].strip().strip("'\"")
+        if directive.startswith("-o") and len(directive) > 2 and not directive[2].isspace():
+            return directive[2:].strip().strip("'\"")
+        try:
+            parts = shlex.split(directive)
+        except ValueError:
+            parts = directive.split()
+        for index, part in enumerate(parts):
+            if part in {"--output", "-o"} and index + 1 < len(parts):
+                return parts[index + 1].strip().strip("'\"")
+    return None
+
+
+def _output_pattern_regex(pattern: str, *, job_id: str, job_name: Optional[str]) -> "re.Pattern[str]":
+    """Compile an ``output_patterns`` entry ("{job_name}.{job_id}.out") into an anchored regex."""
+    regex = ""
+    for piece in re.split(r"(\{job_name\}|\{job_id\}|\*)", pattern):
+        if piece == "{job_id}":
+            regex += re.escape(job_id)
+        elif piece == "{job_name}":
+            regex += re.escape(job_name) if job_name else r".+?"
+        elif piece == "*":
+            regex += r"[^/]*"
+        else:
+            regex += re.escape(piece)
+    return re.compile(f"^{regex}$")
+
+
+def find_job_output(
+    job_id: str,
+    jobs_dir: Optional[Path] = None,
+    config: Optional[Config] = None,
+    *,
+    job_name: Optional[str] = None,
+) -> List[Path]:
+    """
+    Find output files for a job ID under ``jobs_dir`` using ``output_patterns``.
+
+    The job ID must match as a whole token, so ``123`` never matches
+    ``train.41234.out``. Results are sorted newest first.
+    """
+    if config is None:
+        config = get_config()
+    if jobs_dir is None:
+        jobs_dir = config.get_path("jobs_dir")
+    if jobs_dir is None or not Path(jobs_dir).exists():
+        return []
+
+    job_id = str(job_id).strip()
+    if not job_id:
+        return []
+    regexes = [
+        _output_pattern_regex(pattern, job_id=job_id, job_name=job_name)
+        for pattern in config.get_output_patterns()
+    ]
+    matches = []
+    for candidate in Path(jobs_dir).rglob(f"*{job_id}*"):
+        if not candidate.is_file():
+            continue
+        if any(regex.match(candidate.name) for regex in regexes):
+            matches.append(candidate)
+    matches.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return matches
 
 
 def resolve_job_output_path(
@@ -902,13 +770,14 @@ def resolve_job_output_path(
     config: Optional[Config] = None,
 ) -> Optional[Path]:
     """
-    Resolve the expected SLURM output path for a submitted job.
+    Resolve the SLURM output path of a submitted job.
 
-    The preferred source is the job script's ``#SBATCH --output``/``-o``
-    directive with common SLURM filename tokens expanded. If the script does not
-    provide a usable directive, fall back to finding an existing ``.out`` file
-    containing the job id under the configured jobs directory.
+    Uses the script's ``#SBATCH --output`` directive (relative paths resolve
+    against the project root, which is where slurmkit submits from). Falls back
+    to ``find_job_output`` when the script has no usable directive.
     """
+    if config is None:
+        config = get_config()
     script = Path(script_path)
     output_pattern = _extract_output_directive(script)
     if output_pattern:
@@ -920,228 +789,12 @@ def resolve_job_output_path(
         if expanded:
             output_path = Path(expanded).expanduser()
             if not output_path.is_absolute():
-                output_path = script.parent / output_path
+                output_path = Path(config.project_root) / output_path
             return output_path
 
-    matches = find_job_output(str(job_id), jobs_dir=jobs_dir, config=config)
+    matches = find_job_output(str(job_id), jobs_dir=jobs_dir, config=config, job_name=job_name)
     if len(matches) == 1:
         return matches[0]
-    return None
-
-
-def match_output_pattern(
-    filename: str,
-    patterns: Optional[List[str]] = None,
-    config: Optional[Config] = None,
-) -> Optional[Tuple[str, str]]:
-    """
-    Match a filename against configured output patterns.
-
-    Attempts to extract job_name and job_id from a filename using the
-    configured output patterns in priority order.
-
-    Args:
-        filename: Filename to match (not full path).
-        patterns: List of patterns to try. If None, uses config's output_patterns.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        Tuple of (job_name, job_id) if matched, None otherwise.
-
-    Example:
-        >>> match_output_pattern("train_model.12345.out")
-        ('train_model', '12345')
-        >>> match_output_pattern("slurm-12345.out")
-        ('slurm', '12345')
-    """
-    if config is None:
-        config = get_config()
-
-    if patterns is None:
-        patterns = config.get_output_patterns()
-
-    for pattern in patterns:
-        result = _try_match_pattern(filename, pattern)
-        if result:
-            return result
-
-    return None
-
-
-def _try_match_pattern(filename: str, pattern: str) -> Optional[Tuple[str, str]]:
-    """
-    Try to match a filename against a single pattern.
-
-    Patterns support {job_name}, {job_id}, and * wildcards.
-
-    Args:
-        filename: Filename to match.
-        pattern: Pattern string (e.g., "{job_name}.{job_id}.out").
-
-    Returns:
-        Tuple of (job_name, job_id) if matched, None otherwise.
-    """
-    # Convert pattern to regex
-    # Escape dots, replace placeholders with capture groups
-    regex_pattern = pattern
-    regex_pattern = regex_pattern.replace(".", r"\.")
-    regex_pattern = regex_pattern.replace("*", r"[^.]*")
-    regex_pattern = regex_pattern.replace("{job_name}", r"(?P<job_name>.+?)")
-    regex_pattern = regex_pattern.replace("{job_id}", r"(?P<job_id>\d+(?:_\d+)?)")
-
-    # Anchor the pattern
-    regex_pattern = f"^{regex_pattern}$"
-
-    match = re.match(regex_pattern, filename)
-    if match:
-        groups = match.groupdict()
-        job_name = groups.get("job_name", "unknown")
-        job_id = groups.get("job_id", "")
-        if job_id:
-            return (job_name, job_id)
-
-    return None
-
-
-def infer_job_name_from_output(
-    output_path: Path,
-    config: Optional[Config] = None,
-) -> Optional[str]:
-    """
-    Infer the job name from an output file path.
-
-    Args:
-        output_path: Path to the output file.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        Job name if pattern matched, None otherwise.
-    """
-    result = match_output_pattern(output_path.name, config=config)
-    if result:
-        return result[0]
-    return None
-
-
-def infer_job_id_from_output(
-    output_path: Path,
-    config: Optional[Config] = None,
-) -> Optional[str]:
-    """
-    Infer the job ID from an output file path.
-
-    Args:
-        output_path: Path to the output file.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        Job ID if pattern matched, None otherwise.
-    """
-    result = match_output_pattern(output_path.name, config=config)
-    if result:
-        return result[1]
-    return None
-
-
-# =============================================================================
-# Job Script Functions
-# =============================================================================
-
-def infer_script_path(
-    job_id: str,
-    jobs_dir: Optional[Path] = None,
-    config: Optional[Config] = None,
-) -> Optional[Path]:
-    """
-    Infer the job script path for a given job ID.
-
-    Tries multiple strategies in order:
-    1. scontrol show job (for active jobs)
-    2. sacct Command field (for completed jobs)
-    3. Infer from output file location and naming convention
-
-    Args:
-        job_id: SLURM job ID.
-        jobs_dir: Root jobs directory for file-based inference.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        Path to the job script if found, None otherwise.
-    """
-    if config is None:
-        config = get_config()
-
-    if jobs_dir is None:
-        jobs_dir = config.get_path("jobs_dir")
-
-    # Strategy 1: scontrol (for active jobs)
-    script_path = get_job_script_path(job_id)
-    if script_path and script_path.exists():
-        return script_path
-
-    # Strategy 2: sacct Command field
-    info = get_sacct_info([job_id], fields=["JobID", "Command"])
-    if job_id in info:
-        command = info[job_id].get("Command", "")
-        if command and command not in ("(null)", "Unknown", ""):
-            path = Path(command)
-            if path.exists():
-                return path
-
-    # Strategy 3: Infer from output file
-    return _infer_script_from_output(job_id, jobs_dir, config)
-
-
-def _infer_script_from_output(
-    job_id: str,
-    jobs_dir: Optional[Path],
-    config: Config,
-) -> Optional[Path]:
-    """
-    Infer script path from output file location.
-
-    Assumes directory structure:
-        experiment_dir/
-        ├── logs/           <- output files
-        └── job_scripts/    <- job scripts
-
-    Args:
-        job_id: SLURM job ID.
-        jobs_dir: Root jobs directory.
-        config: Configuration object.
-
-    Returns:
-        Path to inferred script, or None.
-    """
-    if jobs_dir is None or not jobs_dir.exists():
-        return None
-
-    # Find output file
-    outputs = find_job_output(job_id, jobs_dir, config)
-    if len(outputs) != 1:
-        return None
-
-    output_path = outputs[0]
-
-    # Extract job name from output filename
-    job_name = infer_job_name_from_output(output_path, config)
-    if not job_name:
-        return None
-
-    # Check if output is in a logs directory
-    logs_dir = output_path.parent
-    if logs_dir.name == JOB_LOGS_SUBDIR:
-        # Look for script in sibling job_scripts directory
-        experiment_dir = logs_dir.parent
-        candidate = experiment_dir / JOB_SCRIPTS_SUBDIR / f"{job_name}.job"
-        if candidate.exists():
-            return candidate
-
-    # Fallback: search for matching .job file
-    matches = list(jobs_dir.rglob(f"{job_name}.job"))
-    if len(matches) == 1:
-        return matches[0]
-
     return None
 
 
@@ -1153,249 +806,54 @@ def submit_job(
     script_path: Union[str, Path],
     dry_run: bool = False,
     extra_args: Optional[List[str]] = None,
+    cwd: Optional[Union[str, Path]] = None,
 ) -> Tuple[bool, Optional[str], str]:
     """
-    Submit a job script using sbatch.
+    Submit a job script with sbatch.
 
-    Args:
-        script_path: Path to the job script.
-        dry_run: If True, print command without executing.
-        extra_args: Additional arguments to pass to sbatch.
+    Jobs are submitted from ``cwd`` (default: the project root), so relative
+    paths in scripts resolve the same way no matter where slurmkit is run.
 
     Returns:
-        Tuple of (success, job_id, message).
-        - success: True if submission succeeded.
-        - job_id: The submitted job ID (None if failed or dry_run).
-        - message: Output message from sbatch or error message.
-
-    Example:
-        >>> success, job_id, msg = submit_job("jobs/train.job")
-        >>> print(f"Submitted job {job_id}")
-        Submitted job 12345
+        (success, job_id, message). ``job_id`` is None for dry runs and failures.
     """
     script_path = Path(script_path)
-
     if not script_path.exists():
         return False, None, f"Script not found: {script_path}"
 
-    cmd = ["sbatch"]
-    if extra_args:
-        cmd.extend(extra_args)
-    cmd.append(str(script_path))
-
+    cmd = ["sbatch", *(extra_args or []), str(script_path)]
     if dry_run:
         return True, None, f"[dry-run] {' '.join(cmd)}"
 
+    if cwd is None:
+        cwd = get_config().project_root
     try:
-        result = run_command(cmd)
+        result = run_command(cmd, cwd=cwd)
+    except SlurmCommandError as exc:
+        return False, None, str(exc)
 
-        if result.returncode == 0:
-            # Parse job ID from sbatch output
-            # Typical output: "Submitted batch job 12345"
-            output = result.stdout.strip()
-            job_id = None
+    if result.returncode != 0:
+        error_msg = result.stderr.strip() or result.stdout.strip()
+        return False, None, f"sbatch failed: {error_msg}"
 
-            match = re.search(r"Submitted batch job (\d+)", output)
-            if match:
-                job_id = match.group(1)
-
-            return True, job_id, output
-
-        else:
-            error_msg = result.stderr.strip() or result.stdout.strip()
-            return False, None, f"sbatch failed: {error_msg}"
-
-    except FileNotFoundError:
-        return False, None, "sbatch command not found. Is SLURM installed?"
+    output = result.stdout.strip()
+    match = re.search(r"Submitted batch job (\d+)", output) or re.match(r"^(\d+)(?:;\S+)?$", output)
+    return True, (match.group(1) if match else None), output
 
 
 def cancel_job(
     job_id: str,
     dry_run: bool = False,
 ) -> Tuple[bool, str]:
-    """
-    Cancel a running or pending job using scancel.
-
-    Args:
-        job_id: SLURM job ID.
-        dry_run: If True, return command preview without executing.
-
-    Returns:
-        Tuple of (success, message).
-    """
+    """Cancel one job with scancel. Returns (success, message)."""
     cmd = ["scancel", str(job_id)]
-
     if dry_run:
         return True, f"[dry-run] {' '.join(cmd)}"
-
     try:
         result = run_command(cmd)
-        if result.returncode == 0:
-            return True, f"Cancelled job {job_id}"
-
-        error_msg = result.stderr.strip() or result.stdout.strip()
-        return False, f"scancel failed: {error_msg}"
-
-    except FileNotFoundError:
-        return False, "scancel command not found. Is SLURM installed?"
-
-
-# =============================================================================
-# Time Parsing Utilities
-# =============================================================================
-
-def parse_elapsed_to_seconds(elapsed: str) -> int:
-    """
-    Parse an elapsed time string from sacct into total seconds.
-
-    Supports formats:
-    - "MM:SS"
-    - "HH:MM:SS"
-    - "D-HH:MM:SS"
-
-    Args:
-        elapsed: Elapsed time string from sacct.
-
-    Returns:
-        Total seconds, or -1 if parsing fails.
-
-    Example:
-        >>> parse_elapsed_to_seconds("01:23:45")
-        5025
-        >>> parse_elapsed_to_seconds("1-12:30:00")
-        131400
-    """
-    parsed = parse_slurm_duration_to_seconds(elapsed)
-    return parsed if parsed is not None else -1
-
-
-def parse_timestamp(timestamp_str: str) -> Optional[datetime]:
-    """
-    Parse a timestamp string from sacct/squeue into a datetime.
-
-    Args:
-        timestamp_str: Timestamp string (e.g., "2025-01-15T14:30:00").
-
-    Returns:
-        Parsed datetime, or None if parsing fails.
-    """
-    if not timestamp_str or timestamp_str in ("N/A", "UNKNOWN", "Unknown"):
-        return None
-
-    try:
-        return datetime.strptime(timestamp_str, "%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-        return None
-
-
-# =============================================================================
-# Job Data Aggregation
-# =============================================================================
-
-def get_jobs_data(
-    target_dir: Path,
-    include_sacct_info: bool = True,
-    sacct_fields: Optional[List[str]] = None,
-    include_pending: bool = True,
-    config: Optional[Config] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Scan a directory for job output files and return aggregated job data.
-
-    Combines information from:
-    - Output file names (job_name, job_id, file path)
-    - sacct (state, elapsed time, etc.)
-    - squeue (pending jobs with wait times)
-
-    Args:
-        target_dir: Directory to scan for .out files.
-        include_sacct_info: Whether to query sacct for job metadata.
-        sacct_fields: List of sacct fields to retrieve.
-        include_pending: Whether to include pending/running jobs from squeue.
-        config: Configuration object. If None, uses global config.
-
-    Returns:
-        List of job data dictionaries with keys:
-        - job_name: Inferred job name
-        - job_id: SLURM job ID
-        - output_file: Path to output file
-        - state: Job state (from sacct or squeue)
-        - Additional fields from sacct_fields
-
-    Example:
-        >>> jobs = get_jobs_data(Path("jobs/exp1"))
-        >>> jobs[0]
-        {'job_name': 'train', 'job_id': '12345', 'state': 'COMPLETED', ...}
-    """
-    if config is None:
-        config = get_config()
-
-    target_dir = Path(target_dir)
-
-    if not target_dir.exists():
-        return []
-
-    # Scan for .out files
-    out_files = sorted(target_dir.rglob("*.out"))
-    if not out_files:
-        return []
-
-    jobs_data = []
-    job_ids_to_query = set()
-
-    # Parse output files
-    for f in out_files:
-        result = match_output_pattern(f.name, config=config)
-        if result:
-            job_name, job_id = result
-            jobs_data.append({
-                "job_name": job_name,
-                "job_id": job_id,
-                "output_file": f,
-            })
-            job_ids_to_query.add(job_id)
-
-    # Get pending/running jobs
-    if include_pending:
-        pending_list = get_pending_jobs()
-        pending_map = {job["job_id"]: job for job in pending_list}
-
-        # Add pending jobs not already in our list
-        for job in pending_list:
-            if job["job_id"] not in job_ids_to_query:
-                jobs_data.append({
-                    "job_name": job["job_name"],
-                    "job_id": job["job_id"],
-                    "output_file": None,
-                    "state": job["state"],
-                    "wait_time": job.get("wait_time"),
-                })
-                job_ids_to_query.add(job["job_id"])
-    else:
-        pending_map = {}
-
-    # Query sacct for additional info
-    if include_sacct_info and job_ids_to_query:
-        fields = sacct_fields or DEFAULT_SACCT_FIELDS.copy()
-        info_map = get_sacct_info(list(job_ids_to_query), fields=fields)
-
-        for job in jobs_data:
-            job_id = job["job_id"]
-
-            if job_id in info_map:
-                # Add sacct fields
-                for field, value in info_map[job_id].items():
-                    if field != "JobID":
-                        job[field.lower()] = value
-
-            elif job_id in pending_map:
-                # Use squeue info for pending jobs
-                job["state"] = pending_map[job_id]["state"]
-                if "wait_time" in pending_map[job_id]:
-                    job["wait_time"] = pending_map[job_id]["wait_time"]
-
-            else:
-                # Mark as unknown
-                job["state"] = "UNKNOWN"
-
-    return jobs_data
+    except SlurmCommandError as exc:
+        return False, str(exc)
+    if result.returncode == 0:
+        return True, f"Cancelled job {job_id}"
+    error_msg = result.stderr.strip() or result.stdout.strip()
+    return False, f"scancel failed: {error_msg}"

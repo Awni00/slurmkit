@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import socket
 import subprocess
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import yaml
 
 from slurmkit.config import Config, get_config
-from slurmkit.collections import Collection, CollectionManager
+from slurmkit.utils.time import now_iso
+from slurmkit.collections import Collection, CollectionManager, refresh_collection
 
 
 # =============================================================================
@@ -100,13 +100,8 @@ class SyncManager:
         Returns:
             Collection sync data dictionary.
         """
-        collection = self._collection_manager.load(name)
-
-        # Refresh states from SLURM
-        updated_count = collection.refresh_states()
-
-        # Save updated collection
-        self._collection_manager.save(collection)
+        with self._collection_manager.transaction(name) as collection:
+            updated_count = refresh_collection(collection).updated
 
         # Build sync data
         summary = collection.get_summary()
@@ -178,7 +173,7 @@ class SyncManager:
         # Build sync file data
         sync_data = {
             "cluster": self.hostname,
-            "synced_at": datetime.now().isoformat(timespec="seconds"),
+            "synced_at": now_iso(),
             "total_collections": len(collections_data),
             "total_jobs_updated": total_updated,
             "collections": collections_data,
@@ -260,7 +255,7 @@ class SyncManager:
             return False
 
         if message is None:
-            message = f"slurmkit sync: {self.hostname} at {datetime.now().isoformat(timespec='seconds')}"
+            message = f"slurmkit sync: {self.hostname} at {now_iso()}"
 
         try:
             # Git add
@@ -276,13 +271,14 @@ class SyncManager:
 
             # Git commit
             result = subprocess.run(
-                ["git", "commit", "-m", message],
+                # Commit only the sync file, never whatever else is staged.
+                ["git", "commit", "-m", message, "--", str(sync_path)],
                 capture_output=True,
                 text=True,
                 cwd=self.sync_dir.parent,
             )
             if result.returncode != 0:
-                if "nothing to commit" in result.stdout:
+                if "nothing to commit" in result.stdout or "no changes added" in result.stdout:
                     print("No changes to commit.")
                     return True
                 print(f"git commit failed: {result.stderr}")
@@ -305,120 +301,3 @@ class SyncManager:
         except FileNotFoundError:
             print("git command not found.")
             return False
-
-    def get_combined_status(
-        self,
-        collection_name: str,
-    ) -> Dict[str, Any]:
-        """
-        Get combined job status across all clusters.
-
-        Merges job information from all sync files to provide a
-        unified view of job states across clusters.
-
-        Args:
-            collection_name: Name of the collection.
-
-        Returns:
-            Dictionary with combined job status information.
-        """
-        all_sync = self.get_all_sync_data()
-
-        combined_jobs = {}
-        clusters = []
-
-        for hostname, sync_data in all_sync.items():
-            clusters.append(hostname)
-            collection_data = sync_data.get("collections", {}).get(collection_name)
-
-            if not collection_data:
-                continue
-
-            for job in collection_data.get("jobs", []):
-                job_name = job["job_name"]
-
-                if job_name not in combined_jobs:
-                    combined_jobs[job_name] = {
-                        "job_name": job_name,
-                        "submissions": [],
-                    }
-
-                # Add this cluster's submission info
-                submission = {
-                    "cluster": hostname,
-                    "job_id": job.get("job_id"),
-                    "state": job.get("state"),
-                }
-
-                combined_jobs[job_name]["submissions"].append(submission)
-
-                # Add resubmissions
-                for resub in job.get("resubmissions", []):
-                    resubmission = {
-                        "cluster": resub.get("hostname", hostname),
-                        "job_id": resub.get("job_id"),
-                        "state": resub.get("state"),
-                        "is_resubmission": True,
-                    }
-                    combined_jobs[job_name]["submissions"].append(resubmission)
-
-        # Compute overall state for each job
-        for job_name, job_data in combined_jobs.items():
-            states = [s["state"] for s in job_data["submissions"] if s["state"]]
-            if "COMPLETED" in states:
-                job_data["overall_state"] = "COMPLETED"
-            elif "RUNNING" in states:
-                job_data["overall_state"] = "RUNNING"
-            elif "PENDING" in states:
-                job_data["overall_state"] = "PENDING"
-            elif any(s in ("FAILED", "CANCELLED", "TIMEOUT") for s in states):
-                job_data["overall_state"] = "FAILED"
-            else:
-                job_data["overall_state"] = "UNKNOWN"
-
-        return {
-            "collection": collection_name,
-            "clusters": clusters,
-            "jobs": list(combined_jobs.values()),
-        }
-
-
-# =============================================================================
-# Convenience Functions
-# =============================================================================
-
-def sync_jobs(
-    collection_names: Optional[List[str]] = None,
-    push: bool = False,
-) -> Dict[str, Any]:
-    """
-    Sync job states and optionally push to git.
-
-    Args:
-        collection_names: Collections to sync. If None, syncs all.
-        push: If True, commit and push sync file to git.
-
-    Returns:
-        Sync data dictionary.
-    """
-    manager = SyncManager()
-    result = manager.sync_all(collection_names)
-
-    if push:
-        manager.push()
-
-    return result
-
-
-def get_cross_cluster_status(collection_name: str) -> Dict[str, Any]:
-    """
-    Get job status across all clusters.
-
-    Args:
-        collection_name: Collection to get status for.
-
-    Returns:
-        Combined status dictionary.
-    """
-    manager = SyncManager()
-    return manager.get_combined_status(collection_name)

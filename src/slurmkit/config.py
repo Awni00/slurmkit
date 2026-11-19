@@ -59,6 +59,23 @@ DEFAULT_CONFIG = {
         "ntasks": 1,
     },
 
+    # How slurmkit talks to SLURM.
+    "slurm": {
+        # Seconds before an sbatch/sacct/squeue/scancel call is abandoned (0 = no limit).
+        "command_timeout": 60,
+        # Name of this cluster, recorded on every attempt so a collection synced
+        # across clusters only refreshes jobs that ran here. Empty = auto-detect
+        # ($SLURM_CLUSTER_NAME, then `scontrol show config`).
+        "cluster_name": None,
+    },
+
+    # Defaults for `slurmkit collections export`.
+    "export": {
+        # Per-job metrics file read into metric.* columns. Placeholders:
+        # {job_name}, {job_id}, {collection}, {results_dir}, and any job parameter.
+        "metrics_path": None,
+    },
+
     # W&B settings (optional)
     "wandb": {
         "entity": None,
@@ -75,7 +92,6 @@ DEFAULT_CONFIG = {
     "ui": {
         "mode": "auto",
         "interactive": True,
-        "show_banner": True,
         "columns": {
             "collections_show": [
                 "job_name",
@@ -131,8 +147,7 @@ ENV_VAR_MAP = {
     "SLURMKIT_CONFIG": None,  # Special: path to config file itself
     "SLURMKIT_JOBS_DIR": "jobs_dir",
     "SLURMKIT_WANDB_ENTITY": "wandb.entity",
-    "SLURMKIT_WANDB_PROJECT": "wandb.default_project",
-    "SLURMKIT_DRY_RUN": "dry_run",
+    "SLURMKIT_WANDB_PROJECT": "wandb.default_projects",
 }
 
 
@@ -178,18 +193,19 @@ class Config:
             project_root: Project root directory. If None, uses current directory.
         """
         self.hostname = socket.gethostname()
-        self.project_root = Path(project_root) if project_root else Path.cwd()
 
-        # Determine config file path
-        if config_path:
-            self.config_path = Path(config_path)
+        explicit_config = Path(config_path) if config_path else None
+        if explicit_config is None and os.environ.get("SLURMKIT_CONFIG"):
+            explicit_config = Path(os.environ["SLURMKIT_CONFIG"])
+
+        if project_root:
+            self.project_root = Path(project_root)
+        elif explicit_config is not None and explicit_config.parent.name == METADATA_DIRNAME:
+            self.project_root = explicit_config.resolve().parent.parent
         else:
-            # Check environment variable first
-            env_config = os.environ.get("SLURMKIT_CONFIG")
-            if env_config:
-                self.config_path = Path(env_config)
-            else:
-                self.config_path = self.project_root / METADATA_DIRNAME / CONFIG_FILENAME
+            self.project_root = find_project_root()
+
+        self.config_path = explicit_config or (self.project_root / METADATA_DIRNAME / CONFIG_FILENAME)
 
         # Load configuration
         self._config = self._load_config()
@@ -234,6 +250,8 @@ class Config:
                 # Handle boolean conversion for dry_run
                 if config_path == "dry_run":
                     value = value.lower() in ("1", "true", "yes")
+                elif config_path == "wandb.default_projects":
+                    value = [item.strip() for item in value.split(",") if item.strip()]
 
                 # Set nested config value
                 _set_nested(config, config_path, value)
@@ -359,6 +377,19 @@ class Config:
 # =============================================================================
 # Module-level convenience functions
 # =============================================================================
+
+def find_project_root(start: Optional[Union[str, Path]] = None) -> Path:
+    """Return the nearest directory at or above ``start`` that contains ``.slurmkit/``.
+
+    Falls back to ``start`` (default: the current directory) when no project is found.
+    """
+    origin = Path(start) if start else Path.cwd()
+    origin = origin.resolve()
+    for candidate in (origin, *origin.parents):
+        if (candidate / METADATA_DIRNAME).is_dir():
+            return candidate
+    return origin
+
 
 # Global config instance (lazily initialized)
 _global_config: Optional[Config] = None
@@ -570,6 +601,8 @@ def format_config_yaml(data: Dict[str, Any], *, with_comments: bool = False) -> 
     )
     notifications = data.get("notifications", DEFAULT_CONFIG["notifications"])
     wandb = data.get("wandb", DEFAULT_CONFIG["wandb"])
+    slurm = data.get("slurm", DEFAULT_CONFIG["slurm"])
+    export = data.get("export", DEFAULT_CONFIG["export"])
 
     lines = [
         "# slurmkit configuration",
@@ -586,6 +619,16 @@ def format_config_yaml(data: Dict[str, Any], *, with_comments: bool = False) -> 
         "slurm_defaults:",
         _yaml_block(slurm_defaults, indent=2),
         "",
+        "# How slurmkit calls SLURM. command_timeout is in seconds (0 = no limit);",
+        "# cluster_name tags each attempt (empty = $SLURM_CLUSTER_NAME or scontrol).",
+        "slurm:",
+        _yaml_block(slurm, indent=2),
+        "",
+        "# Defaults for `slurmkit collections export` (metrics_path supports",
+        "# {job_name}, {job_id}, {collection}, {results_dir} and job parameters).",
+        "export:",
+        _yaml_block(export, indent=2),
+        "",
         "# Cleanup defaults used by `slurmkit clean` commands.",
         "cleanup:",
         _yaml_block(cleanup, indent=2),
@@ -594,7 +637,6 @@ def format_config_yaml(data: Dict[str, Any], *, with_comments: bool = False) -> 
         "ui:",
         f"  mode: {ui.get('mode', DEFAULT_CONFIG['ui']['mode'])}  # plain | rich | auto",
         f"  interactive: {str(bool(ui.get('interactive', DEFAULT_CONFIG['ui']['interactive']))).lower()}",
-        f"  show_banner: {str(bool(ui.get('show_banner', DEFAULT_CONFIG['ui']['show_banner']))).lower()}",
         "  # Jobs table columns for `slurmkit collections show` in display order.",
         "  columns:",
         "    collections_show:",
