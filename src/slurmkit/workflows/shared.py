@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
@@ -13,6 +10,7 @@ from slurmkit.collections import Collection
 from slurmkit.config import Config
 from slurmkit.generate import JobGenerator, resolve_spec_job_paths
 from slurmkit.spec_interpolation import build_job_subdir_context
+from slurmkit.utils.callbacks import load_callback
 
 
 @dataclass(frozen=True)
@@ -44,27 +42,7 @@ def load_python_callback(
 ) -> Optional[Callable[[Dict[str, Any]], Any]]:
     if file_path is None:
         return None
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"{callback_kind} file not found: {path}")
-
-    module_name = f"slurmkit_callback_{callback_kind}_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module from {path}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-
-    if not hasattr(module, function_name):
-        raise AttributeError(
-            f"{callback_kind} function '{function_name}' not found in {path}"
-        )
-    callback = getattr(module, function_name)
-    if not callable(callback):
-        raise TypeError(f"{callback_kind} '{function_name}' in {path} is not callable")
-    return callback
+    return load_callback(file_path, function_name, label=callback_kind)
 
 
 def build_generation_metadata(

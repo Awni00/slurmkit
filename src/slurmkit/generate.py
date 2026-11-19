@@ -11,17 +11,17 @@ The generated scripts can be automatically added to collections for tracking.
 
 from __future__ import annotations
 
-import importlib.util
 import itertools
-import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 import yaml
-from jinja2 import Environment, FileSystemLoader, Template
+from jinja2 import Environment, FileSystemLoader
 
 from slurmkit.config import JOB_LOGS_SUBDIR, JOB_SCRIPTS_SUBDIR, Config, get_config
-from slurmkit.collections import Collection, CollectionManager
+from slurmkit.collections import Collection
+from slurmkit.define import params_hash
+from slurmkit.utils.callbacks import load_callback
 from slurmkit.spec_interpolation import build_job_subdir_context, render_spec_string
 
 
@@ -315,75 +315,16 @@ def load_param_parse_function(
     file_path: Union[str, Path],
     function_name: str = "parse_params",
 ) -> Callable[[Dict[str, Any]], Union[Dict[str, Any], List[Dict[str, Any]]]]:
-    """
-    Load a Python function for deriving effective job parameters.
-
-    The function should have signature:
-        def parse_params(params: dict) -> dict | list[dict]
-    """
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"Parameter parser file not found: {file_path}")
-
-    spec = importlib.util.spec_from_file_location("param_parse_module", file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["param_parse_module"] = module
-    spec.loader.exec_module(module)
-
-    if not hasattr(module, function_name):
-        raise AttributeError(
-            f"Function '{function_name}' not found in {file_path}"
-        )
-
-    return getattr(module, function_name)
+    """Load ``parse_params(params) -> dict | list[dict]`` from a file."""
+    return load_callback(file_path, function_name, label="Parameter parser")
 
 
 def load_param_filter_function(
     file_path: Union[str, Path],
     function_name: str = "include_params",
 ) -> Callable[[Dict[str, Any]], bool]:
-    """
-    Load a Python function for filtering parameter combinations.
-
-    The function should have signature:
-        def include_params(params: dict) -> bool
-
-    Args:
-        file_path: Path to the Python file.
-        function_name: Name of the function to load.
-
-    Returns:
-        The loaded function.
-
-    Raises:
-        FileNotFoundError: If the file doesn't exist.
-        AttributeError: If the function isn't found in the file.
-    """
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"Parameter filter file not found: {file_path}")
-
-    # Load the module dynamically
-    spec = importlib.util.spec_from_file_location("param_filter_module", file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["param_filter_module"] = module
-    spec.loader.exec_module(module)
-
-    # Get the function
-    if not hasattr(module, function_name):
-        raise AttributeError(
-            f"Function '{function_name}' not found in {file_path}"
-        )
-
-    return getattr(module, function_name)
+    """Load ``include_params(params) -> bool`` from a file."""
+    return load_callback(file_path, function_name, label="Parameter filter")
 
 
 def resolve_parameters_callback_specs(
@@ -426,14 +367,6 @@ def resolve_parameters_callback_specs(
     return resolved
 
 
-def resolve_parameters_filter_spec(
-    parameters: Dict[str, Any],
-    base_dir: Union[str, Path],
-) -> Dict[str, Any]:
-    """Backward-compatible wrapper for parameter callback path resolution."""
-    return resolve_parameters_callback_specs(parameters, base_dir)
-
-
 # =============================================================================
 # SLURM Arguments Logic
 # =============================================================================
@@ -442,44 +375,8 @@ def load_slurm_args_function(
     file_path: Union[str, Path],
     function_name: str = "get_slurm_args",
 ) -> Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]:
-    """
-    Load a Python function for computing SLURM arguments.
-
-    The function should have signature:
-        def get_slurm_args(params: dict, defaults: dict) -> dict
-
-    Args:
-        file_path: Path to the Python file.
-        function_name: Name of the function to load.
-
-    Returns:
-        The loaded function.
-
-    Raises:
-        FileNotFoundError: If the file doesn't exist.
-        AttributeError: If the function isn't found in the file.
-    """
-    file_path = Path(file_path)
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"SLURM args file not found: {file_path}")
-
-    # Load the module dynamically
-    spec = importlib.util.spec_from_file_location("slurm_args_module", file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load module from {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["slurm_args_module"] = module
-    spec.loader.exec_module(module)
-
-    # Get the function
-    if not hasattr(module, function_name):
-        raise AttributeError(
-            f"Function '{function_name}' not found in {file_path}"
-        )
-
-    return getattr(module, function_name)
+    """Load ``get_slurm_args(params, defaults) -> dict`` from a file."""
+    return load_callback(file_path, function_name, label="SLURM args logic")
 
 
 def compute_slurm_args(
@@ -729,6 +626,7 @@ class JobGenerator:
         job_name_pattern: Optional[str] = None,
         logs_dir: Optional[Union[str, Path]] = None,
         config: Optional[Config] = None,
+        collection_name: Optional[str] = None,
     ):
         """
         Initialize the job generator.
@@ -747,6 +645,7 @@ class JobGenerator:
             config = get_config()
 
         self.config = config
+        self.collection_name = collection_name
         self.template_path = Path(template_path)
         self.parameters = parameters
         self.job_name_pattern = job_name_pattern
@@ -832,6 +731,7 @@ class JobGenerator:
             "job_name": job_name,
             "slurm": slurm_args,
             "logs_dir": str(self.logs_dir) if self.logs_dir else ".",
+            "collection": self.collection_name,
             "params": params,
             **params,
         }
@@ -951,6 +851,7 @@ class JobGenerator:
             job_name_pattern=spec.get("job_name_pattern"),
             logs_dir=job_paths["logs_dir"],
             config=config,
+            collection_name=collection_name,
         )
 
     def generate(
@@ -958,6 +859,7 @@ class JobGenerator:
         output_dir: Union[str, Path],
         collection: Optional[Collection] = None,
         dry_run: bool = False,
+        skip_existing: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Generate job scripts.
@@ -975,7 +877,7 @@ class JobGenerator:
             - slurm_args: Computed SLURM arguments
         """
         generated = []
-        for item in self.plan(output_dir=output_dir, collection=collection):
+        for item in self.plan(output_dir=output_dir, collection=collection, skip_existing=skip_existing):
             job_info = self.generate_one(
                 output_dir=output_dir,
                 params=item["parameters"],
@@ -987,11 +889,12 @@ class JobGenerator:
 
             # Dry-run planning must not mutate the target collection.
             if collection is not None and not dry_run:
-                collection.add_job(
+                job = collection.add_job(
                     job_name=item["job_name"],
                     script_path=job_info["script_path"],
                     parameters=item["parameters"],
                 )
+                job["params_hash"] = params_hash(item["parameters"])
 
         return generated
 
@@ -999,6 +902,7 @@ class JobGenerator:
         self,
         output_dir: Union[str, Path],
         collection: Optional[Collection] = None,
+        skip_existing: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Plan generated jobs without mutating the filesystem or collection.
@@ -1019,15 +923,25 @@ class JobGenerator:
         )
 
         used_names = set()
+        existing_hashes = set()
         if collection is not None:
             used_names.update(
                 str(job.get("job_name"))
                 for job in collection.jobs
                 if job.get("job_name")
             )
+            if skip_existing:
+                existing_hashes = {
+                    job.get("params_hash") or params_hash(job.get("parameters") or {})
+                    for job in collection.jobs
+                }
 
         planned = []
+        self.skipped_existing = 0
         for params in param_list:
+            if params_hash(params) in existing_hashes:
+                self.skipped_existing += 1
+                continue
             base_job_name = generate_job_name(
                 params,
                 pattern=self.job_name_pattern,
@@ -1045,181 +959,3 @@ class JobGenerator:
             )
 
         return planned
-
-    def preview(self, index: int = 0) -> str:
-        """
-        Preview a generated script without writing files.
-
-        Args:
-            index: Index of the parameter combination to preview.
-
-        Returns:
-            Rendered script content.
-        """
-        # Expand parameters
-        param_list = expand_parameters(
-            self.parameters,
-            filter_func=self.param_filter_func,
-            parse_func=self.param_parse_func,
-        )
-
-        if index >= len(param_list):
-            raise IndexError(f"Index {index} out of range (max {len(param_list) - 1})")
-
-        params = param_list[index]
-
-        # Generate job name
-        job_name = generate_job_name(
-            params,
-            pattern=self.job_name_pattern,
-            env=self._env,
-        )
-
-        _, content = self._render_job(params=params, job_name=job_name)
-        return content
-
-    def count_jobs(self) -> int:
-        """
-        Count how many jobs would be generated.
-
-        Returns:
-            Number of parameter combinations.
-        """
-        return len(
-            expand_parameters(
-                self.parameters,
-                filter_func=self.param_filter_func,
-                parse_func=self.param_parse_func,
-            )
-        )
-
-    def list_job_names(self) -> List[str]:
-        """
-        List all job names that would be generated.
-
-        Returns:
-            List of job names.
-        """
-        param_list = expand_parameters(
-            self.parameters,
-            filter_func=self.param_filter_func,
-            parse_func=self.param_parse_func,
-        )
-        return [
-            generate_job_name(params, pattern=self.job_name_pattern, env=self._env)
-            for params in param_list
-        ]
-
-
-# =============================================================================
-# Convenience Functions
-# =============================================================================
-
-def generate_jobs(
-    template_path: Union[str, Path],
-    parameters: Dict[str, Any],
-    output_dir: Union[str, Path],
-    slurm_defaults: Optional[Dict[str, Any]] = None,
-    slurm_logic_file: Optional[Union[str, Path]] = None,
-    job_name_pattern: Optional[str] = None,
-    collection_name: Optional[str] = None,
-    dry_run: bool = False,
-) -> List[Dict[str, Any]]:
-    """
-    Generate job scripts (convenience function).
-
-    Args:
-        template_path: Path to the Jinja2 template.
-        parameters: Parameter specification.
-        output_dir: Output directory for scripts.
-        slurm_defaults: Default SLURM arguments.
-        slurm_logic_file: Path to SLURM args logic file.
-        job_name_pattern: Pattern for job names.
-        collection_name: Name of collection to add jobs to.
-        dry_run: If True, don't write files.
-
-    Returns:
-        List of generated job info dicts.
-    """
-    generator = JobGenerator(
-        template_path=template_path,
-        parameters=parameters,
-        slurm_defaults=slurm_defaults,
-        slurm_logic_file=slurm_logic_file,
-        job_name_pattern=job_name_pattern,
-    )
-
-    collection = None
-    if collection_name:
-        manager = CollectionManager()
-        collection = manager.get_or_create(collection_name)
-
-    result = generator.generate(
-        output_dir=output_dir,
-        collection=collection,
-        dry_run=dry_run,
-    )
-
-    if collection and not dry_run:
-        # Update collection with generation parameters
-        collection.parameters = parameters
-        manager.save(collection)
-
-    return result
-
-
-def generate_jobs_from_spec(
-    spec_path: Union[str, Path],
-    collection_name: Optional[str] = None,
-    dry_run: bool = False,
-) -> List[Dict[str, Any]]:
-    """
-    Generate job scripts from a spec file (convenience function).
-
-    Args:
-        spec_path: Path to the job spec YAML file.
-        collection_name: Name of collection to add jobs to.
-        dry_run: If True, don't write files.
-
-    Returns:
-        List of generated job info dicts.
-    """
-    spec_path = Path(spec_path)
-    spec = load_job_spec(spec_path)
-    config = get_config()
-    context = build_job_subdir_context(
-        spec_data=spec,
-        spec_path=spec_path,
-        collection_name=collection_name,
-        project_root=getattr(config, "project_root", None),
-    )
-    generator = JobGenerator.from_spec(
-        spec_path,
-        config=config,
-        collection_name=collection_name,
-        interpolation_context=context,
-    )
-    job_paths = resolve_spec_job_paths(spec, config, interpolation_context=context)
-
-    collection = None
-    manager = None
-    if collection_name:
-        manager = CollectionManager()
-        collection = manager.get_or_create(
-            collection_name,
-            description=spec.get("description", ""),
-        )
-
-    result = generator.generate(
-        output_dir=job_paths["scripts_dir"],
-        collection=collection,
-        dry_run=dry_run,
-    )
-
-    if collection and not dry_run:
-        # Update collection with generation parameters
-        collection.parameters = spec.get("parameters", {})
-        collection.description = spec.get("description", "")
-        manager.save(collection)
-
-    return result

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from slurmkit.collections import (
+    refresh_collection,
     Collection,
     CollectionManager,
     JOB_STATE_COMPLETED,
@@ -19,9 +20,11 @@ from slurmkit.collections import (
     JOB_STATE_UNKNOWN,
 )
 from slurmkit.config import Config
+from slurmkit.definitions import DefinitionGenerator, find_script_owners, load_definition
 from slurmkit.generate import JobGenerator, load_job_spec
 from slurmkit.spec_interpolation import has_template_syntax
-from slurmkit.slurm import resolve_job_output_path, submit_job
+from slurmkit.slurm import current_cluster_name, resolve_job_output_path, submit_job
+from slurmkit.utils.time import now_iso
 
 from .shared import (
     ReviewPlan,
@@ -85,58 +88,6 @@ def normalize_resubmit_filter_name(filter_name: str) -> str:
     return normalized
 
 
-def _normalize_state_token(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    token = text.upper().split()[0].rstrip("+")
-    match = re.match(r"^[A-Z_]+", token)
-    if match:
-        token = match.group(0)
-    return token or None
-
-
-def _collect_raw_state_tokens(raw_state: Any) -> Set[str]:
-    if not isinstance(raw_state, dict):
-        return set()
-
-    tokens: Set[str] = set()
-
-    def _add_token(value: Any) -> None:
-        token = _normalize_state_token(value)
-        if token:
-            tokens.add(token)
-
-    resolution = raw_state.get("resolution")
-    if isinstance(resolution, dict):
-        _add_token(resolution.get("canonical_state"))
-
-    rows = raw_state.get("rows")
-    if isinstance(rows, dict):
-        for key in ("parent", "batch", "extern"):
-            entry = rows.get(key)
-            if isinstance(entry, dict):
-                _add_token(entry.get("state_base"))
-                _add_token(entry.get("state_raw"))
-        others = rows.get("others")
-        if isinstance(others, list):
-            for entry in others:
-                if isinstance(entry, dict):
-                    _add_token(entry.get("state_base"))
-                    _add_token(entry.get("state_raw"))
-
-    all_rows = raw_state.get("all_rows")
-    if isinstance(all_rows, list):
-        for entry in all_rows:
-            if isinstance(entry, dict):
-                _add_token(entry.get("state_base"))
-                _add_token(entry.get("state_raw"))
-
-    return tokens
-
-
 def _row_matches_resubmit_filter(row: Dict[str, Any], normalized_filter: str) -> bool:
     if normalized_filter == "all":
         return True
@@ -145,13 +96,16 @@ def _row_matches_resubmit_filter(row: Dict[str, Any], normalized_filter: str) ->
     if normalized_filter in _RESUBMIT_CANONICAL_FILTERS:
         return effective_state == normalized_filter
 
+    # Raw-state filters match the job's resolved SLURM state only (never a
+    # step row), so --filter oom does not pick up a completed job that had
+    # one OOM srun step.
     desired_terminal = _RESUBMIT_TERMINAL_FILTER_TOKENS[normalized_filter]
-    terminal_tokens = set()
-    effective_state_raw = _normalize_state_token(row.get("effective_state_raw"))
-    if effective_state_raw:
-        terminal_tokens.add(effective_state_raw)
-    terminal_tokens.update(_collect_raw_state_tokens(row.get("effective_raw_state")))
-    return desired_terminal in terminal_tokens
+    resolved_states = {row.get("effective_state_raw")}
+    raw_state = row.get("effective_raw_state")
+    if isinstance(raw_state, dict) and isinstance(raw_state.get("resolution"), dict):
+        resolved_states.add(raw_state["resolution"].get("canonical_state"))
+    tokens = {str(value).strip().upper().split(" ")[0].rstrip("+") for value in resolved_states if value}
+    return desired_terminal in tokens
 
 
 @dataclass
@@ -166,6 +120,9 @@ class GeneratePlan:
     logs_dir: Path
     items: List[Dict[str, Any]]
     review: ReviewPlan
+    skipped_existing: int = 0
+    clashes: Dict[str, str] = field(default_factory=dict)
+    allow_duplicates: bool = False
 
 
 @dataclass
@@ -195,6 +152,7 @@ def plan_generate(
     manager: CollectionManager,
     spec_path: Path,
     collection_name: str,
+    allow_duplicates: bool = False,
 ) -> GeneratePlan:
     spec_data = load_job_spec(spec_path)
     existing_collection = manager.load(collection_name) if manager.exists(collection_name) else None
@@ -213,7 +171,17 @@ def plan_generate(
     logs_dir = job_paths["logs_dir"]
     raw_job_subdir = str(spec_data.get("job_subdir", ""))
     job_subdir = str(job_paths["job_subdir"])
-    items = generator.plan(output_dir=scripts_dir, collection=existing_collection)
+    items = generator.plan(
+        output_dir=scripts_dir,
+        collection=existing_collection,
+        skip_existing=not allow_duplicates,
+    )
+    skipped_existing = getattr(generator, "skipped_existing", 0)
+    clashes = find_script_owners(
+        manager,
+        [Path(item["script_path"]) for item in items],
+        exclude=manager.normalize_name(collection_name),
+    )
     renamed = [
         f"{item['base_job_name']} -> {item['job_name']}"
         for item in items
@@ -240,8 +208,14 @@ def plan_generate(
             f"Scripts dir: {scripts_dir}",
             f"Logs dir: {logs_dir}",
             f"Jobs to generate: {len(items)}",
-            "Mode: append-only",
-        ] + ([f"Renamed for collisions: {len(renamed)}"] if renamed else []),
+        ]
+        + ([f"Already in collection (same params, skipped): {skipped_existing}"] if skipped_existing else [])
+        + ([f"Renamed for collisions: {len(renamed)}"] if renamed else [])
+        + (
+            [f"Script clash: {len(clashes)} script(s) belong to {', '.join(sorted(set(clashes.values())))}"]
+            if clashes
+            else []
+        ),
         review_items,
     )
     return GeneratePlan(
@@ -255,6 +229,9 @@ def plan_generate(
         logs_dir=logs_dir,
         items=items,
         review=review,
+        skipped_existing=skipped_existing,
+        clashes=clashes,
+        allow_duplicates=allow_duplicates,
     )
 
 
@@ -264,7 +241,14 @@ def execute_generate(
     manager: CollectionManager,
     plan: GeneratePlan,
     dry_run: bool,
+    force: bool = False,
 ) -> Dict[str, Any]:
+    if plan.clashes and not force and not dry_run:
+        owners = ", ".join(repr(owner) for owner in sorted(set(plan.clashes.values())))
+        raise FileExistsError(
+            f"{len(plan.clashes)} job script(s) in {plan.scripts_dir} are already tracked by {owners}; "
+            "generating would overwrite them. Use a different job_subdir in the spec, or pass --force."
+        )
     preview = None
     if plan.items:
         first = plan.items[0]
@@ -277,27 +261,28 @@ def execute_generate(
             "collection": None,
         }
 
-    collection = manager.get_or_create(
+    with manager.transaction(
         plan.collection_name,
+        create=True,
         description=plan.spec_data.get("description", ""),
-    )
-    generated = plan.generator.generate(
-        output_dir=plan.scripts_dir,
-        collection=collection,
-        dry_run=False,
-    )
-    collection.parameters = plan.spec_data.get("parameters", {})
-    if plan.spec_data.get("description"):
-        collection.description = plan.spec_data.get("description", "")
-    collection.generation = build_generation_metadata(
-        generator=plan.generator,
-        scripts_dir=plan.scripts_dir,
-        logs_dir=plan.logs_dir,
-        job_subdir=plan.job_subdir,
-        spec_path=plan.spec_path,
-        project_root=getattr(config, "project_root", None),
-    )
-    manager.save(collection)
+    ) as collection:
+        generated = plan.generator.generate(
+            output_dir=plan.scripts_dir,
+            collection=collection,
+            dry_run=False,
+            skip_existing=not plan.allow_duplicates,
+        )
+        collection.parameters = plan.spec_data.get("parameters", {})
+        if plan.spec_data.get("description"):
+            collection.description = plan.spec_data.get("description", "")
+        collection.generation = build_generation_metadata(
+            generator=plan.generator,
+            scripts_dir=plan.scripts_dir,
+            logs_dir=plan.logs_dir,
+            job_subdir=plan.job_subdir,
+            spec_path=plan.spec_path,
+            project_root=getattr(config, "project_root", None),
+        )
     return {
         "generated_count": len(generated),
         "preview": preview,
@@ -347,6 +332,72 @@ def plan_submit_collection(
     )
 
 
+class _SubmissionRecorder:
+    """Persist submissions in small batches under the collection lock.
+
+    Job IDs are written within ``flush_seconds`` of sbatch returning and always
+    on exit (including Ctrl-C), without holding the lock for the whole loop,
+    so a job's notify trap is never blocked by a long submission.
+    """
+
+    def __init__(self, manager: CollectionManager, collection: Collection, flush_seconds: float = 2.0):
+        self.manager = manager
+        self.collection = collection
+        self.flush_seconds = flush_seconds
+        self._pending: List[Any] = []
+        self._last_flush = time.monotonic()
+
+    def record(self, apply) -> None:
+        apply(self.collection)  # keep the in-memory copy current for callers
+        self._pending.append(apply)
+        if time.monotonic() - self._last_flush >= self.flush_seconds:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        pending, self._pending = self._pending, []
+        with self.manager.transaction(self.collection.name, create=True) as fresh:
+            for apply in pending:
+                apply(fresh)
+        self._last_flush = time.monotonic()
+
+
+def _record_submission(
+    collection: Collection,
+    *,
+    job_name: str,
+    job_id: Optional[str],
+    script_path: Path,
+    output_path: Optional[Path],
+) -> None:
+    job = collection.get_job(job_name)
+    if job is None:
+        return
+    primary = job["attempts"][0]
+    if primary.get("job_id") is None:
+        collection.update_job(
+            job_name,
+            job_id=job_id,
+            state="PENDING",  # sbatch accepted it; the next refresh has the real state
+            output_path=output_path,
+            submitted_at=now_iso(),
+            hostname=socket.gethostname(),
+            cluster=current_cluster_name(),
+        )
+    else:
+        # Already submitted once: keep that history and add a new attempt.
+        collection.add_resubmission(
+            job_name,
+            job_id=str(job_id),
+            output_path=output_path,
+            attempt_job_name=job_name,
+            attempt_script_path=script_path,
+            attempt_parameters=job.get("parameters", {}),
+            regenerated=False,
+        )
+
+
 def execute_submit_collection(
     *,
     manager: CollectionManager,
@@ -356,42 +407,47 @@ def execute_submit_collection(
 ) -> Dict[str, Any]:
     submitted = 0
     results: List[Dict[str, Any]] = []
-    for index, item in enumerate(plan.items):
-        success, job_id, message = submit_job(item["path"], dry_run=dry_run)
-        results.append(
-            {
-                "job_name": item["job_name"],
-                "success": success,
-                "job_id": job_id,
-                "message": message,
-            }
-        )
-        if success:
-            submitted += 1
-            if not dry_run:
-                output_path = None
-                if job_id is not None:
-                    output_path = resolve_job_output_path(
-                        item["path"],
-                        str(job_id),
-                        job_name=item["job_name"],
-                        jobs_dir=manager.config.get_path("jobs_dir"),
-                        config=manager.config,
+    recorder = _SubmissionRecorder(manager, plan.collection)
+    try:
+        for index, item in enumerate(plan.items):
+            success, job_id, message = submit_job(item["path"], dry_run=dry_run)
+            results.append(
+                {
+                    "job_name": item["job_name"],
+                    "success": success,
+                    "job_id": job_id,
+                    "message": message,
+                }
+            )
+            if success:
+                submitted += 1
+                if not dry_run:
+                    output_path = None
+                    if job_id is not None:
+                        output_path = resolve_job_output_path(
+                            item["path"],
+                            str(job_id),
+                            job_name=item["job_name"],
+                            jobs_dir=manager.config.get_path("jobs_dir"),
+                            config=manager.config,
+                        )
+                    recorder.record(
+                        lambda coll, item=item, job_id=job_id, output_path=output_path: _record_submission(
+                            coll,
+                            job_name=item["job_name"],
+                            job_id=job_id,
+                            script_path=item["path"],
+                            output_path=output_path,
+                        )
                     )
-                plan.collection.update_job(
-                    item["job_name"],
-                    job_id=job_id,
-                    output_path=output_path,
-                    submitted_at=datetime.now().isoformat(timespec="seconds"),
-                )
-        if delay > 0 and index < len(plan.items) - 1 and not dry_run:
-            time.sleep(delay)
-
-    if not dry_run and submitted:
-        manager.save(plan.collection)
+            if delay > 0 and index < len(plan.items) - 1 and not dry_run:
+                time.sleep(delay)
+    finally:
+        recorder.flush()
 
     return {
         "submitted_count": submitted,
+        "dry_run": dry_run,
         "results": results,
     }
 
@@ -434,6 +490,10 @@ def _resolve_resubmit_jobs(
     ]
 
 
+def _latest_state(job: Dict[str, Any]) -> str:
+    return str(job["attempts"][-1].get("state") or "unknown")
+
+
 def plan_resubmit_collection(
     *,
     config: Config,
@@ -450,7 +510,7 @@ def plan_resubmit_collection(
     target_job_names: Optional[List[str]] = None,
 ) -> ResubmitPlan:
     normalized_filter = normalize_resubmit_filter_name(filter_name)
-    collection.refresh_states()
+    refresh_result = refresh_collection(collection)
     static_extra_params = parse_key_value_pairs(extra_params)
     resolved_regenerate = True if regenerate is None else bool(regenerate)
     group_name = submission_group or datetime.now().strftime("resubmit_%Y%m%d_%H%M%S")
@@ -472,9 +532,30 @@ def plan_resubmit_collection(
         target_job_names=target_job_names,
     )
     warnings: List[str] = []
+    if not refresh_result.ok:
+        warnings.append(f"Could not refresh from SLURM ({refresh_result.error}); using saved states.")
     generation_context: Optional[Dict[str, Any]] = None
     resubmit_generator: Optional[JobGenerator] = None
-    if resolved_regenerate:
+    generation_meta = collection.generation if isinstance(collection.generation, dict) else {}
+    source = generation_meta.get("source") or {}
+    if regenerate is None and not (source.get("kind") == "python" or generation_meta.get("template_path")):
+        resolved_regenerate = False
+        warnings.append("No generation metadata; resubmitting the existing scripts (--no-regenerate).")
+    if resolved_regenerate and source.get("kind") == "python":
+        project_root = Path(config.project_root)
+        definition = load_definition(
+            project_root / str(source.get("path")),
+            name=source.get("collection"),
+            project_root=project_root,
+        )
+        if template is not None:
+            definition.template, definition.command = template, None
+        resubmit_generator = DefinitionGenerator(definition, config=config)
+        generation_context = {
+            "scripts_dir": resubmit_generator.scripts_dir,
+            "logs_dir": resubmit_generator.logs_dir,
+        }
+    elif resolved_regenerate:
         generation_context = resolve_generation_context(
             collection,
             template_override=template,
@@ -560,10 +641,15 @@ def plan_resubmit_collection(
         )
 
     review_items = []
+    distinct_extra = {repr(sorted(item["resolved_extra_params"].items())) for item in items}
+    shared_extra = items[0]["resolved_extra_params"] if items and len(distinct_extra) == 1 else None
     for item in items[:10]:
-        review_items.append(f"{item['job_name']} (original ID: {item['original_job_id']})")
-        if item["resolved_extra_params"]:
-            review_items.append(f"extra params: {item['resolved_extra_params']}")
+        line = f"{item['job_name']} (was {item['original_job_id']}, {item['job'] and _latest_state(item['job'])})"
+        if item["resolved_extra_params"] and shared_extra is None:
+            line += f" extra params: {item['resolved_extra_params']}"
+        review_items.append(line)
+    if len(items) > 10:
+        review_items.append(f"... and {len(items) - 10} more")
     if skipped:
         review_items.extend(
             f"skip {item['job_name']}{': ' + item['reason'] if item.get('reason') else ''}"
@@ -578,6 +664,7 @@ def plan_resubmit_collection(
             f"Regenerate scripts: {'yes' if resolved_regenerate else 'no'}",
             f"Submission group: {group_name}",
             f"Jobs to resubmit: {len(items)}",
+            *([f"Extra params: {', '.join(f'{k}={v}' for k, v in shared_extra.items())}"] if shared_extra else []),
         ] + ([f"Warnings: {len(warnings)}"] if warnings else []),
         review_items,
     )
@@ -602,7 +689,21 @@ def execute_resubmit_collection(
 ) -> Dict[str, Any]:
     resubmitted = 0
     results = []
+    recorder = _SubmissionRecorder(manager, plan.collection)
+    try:
+        _resubmit_items(manager, plan, dry_run, results, recorder)
+    finally:
+        recorder.flush()
+    resubmitted = sum(1 for result in results if result["success"])
+    return {
+        "resubmitted_count": resubmitted,
+        "dry_run": dry_run,
+        "results": results,
+        "skipped": plan.skipped,
+    }
 
+
+def _resubmit_items(manager, plan, dry_run, results, recorder) -> None:
     for item in plan.items:
         attempt_script_path = item["attempt_script_path"]
         if item["regenerated"]:
@@ -614,7 +715,11 @@ def execute_resubmit_collection(
                 dry_run=dry_run,
             )
 
-        success, job_id, message = submit_job(attempt_script_path, dry_run=dry_run)
+        if dry_run and item["regenerated"]:
+            # The regenerated script is not written in a dry run, so there is nothing to check.
+            success, job_id, message = True, None, f"[dry-run] would write and submit {attempt_script_path}"
+        else:
+            success, job_id, message = submit_job(attempt_script_path, dry_run=dry_run)
         results.append(
             {
                 "job_name": item["job_name"],
@@ -623,35 +728,27 @@ def execute_resubmit_collection(
                 "message": message,
             }
         )
-        if success:
-            resubmitted += 1
-            if not dry_run:
-                output_path = None
-                if job_id is not None:
-                    output_path = resolve_job_output_path(
-                        attempt_script_path,
-                        str(job_id),
-                        job_name=item["attempt_job_name"],
-                        jobs_dir=manager.config.get_path("jobs_dir"),
-                        config=manager.config,
-                    )
-                plan.collection.add_resubmission(
+        if success and not dry_run:
+            output_path = None
+            if job_id is not None:
+                output_path = resolve_job_output_path(
+                    attempt_script_path,
+                    str(job_id),
+                    job_name=item["attempt_job_name"],
+                    jobs_dir=manager.config.get_path("jobs_dir"),
+                    config=manager.config,
+                )
+            attempt_parameters = item["effective_params"] if item["regenerated"] else item["job"].get("parameters", {})
+            recorder.record(
+                lambda coll, item=item, job_id=job_id, output_path=output_path, script=attempt_script_path, params=attempt_parameters: coll.add_resubmission(
                     item["job_name"],
                     job_id=str(job_id),
                     output_path=output_path,
                     extra_params=item["resolved_extra_params"],
                     submission_group=plan.submission_group,
                     attempt_job_name=item["attempt_job_name"],
-                    attempt_script_path=attempt_script_path,
-                    attempt_parameters=item["effective_params"] if item["regenerated"] else item["job"].get("parameters", {}),
+                    attempt_script_path=script,
+                    attempt_parameters=params,
                     regenerated=item["regenerated"],
                 )
-
-    if not dry_run and resubmitted:
-        manager.save(plan.collection)
-
-    return {
-        "resubmitted_count": resubmitted,
-        "results": results,
-        "skipped": plan.skipped,
-    }
+            )

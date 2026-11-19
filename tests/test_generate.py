@@ -450,7 +450,7 @@ echo "Batch size: {{ batch_size }}"
             },
             slurm_defaults={"partition": "gpu", "time": "1:00:00"},
         )
-        assert generator.count_jobs() == 4
+        assert len(generator.plan(output_dir='.')) == 4
 
     def test_generator_list_names(self, template_dir):
         """Test listing job names."""
@@ -463,7 +463,7 @@ echo "Batch size: {{ batch_size }}"
             slurm_defaults={"partition": "gpu", "time": "1:00:00"},
             job_name_pattern="job_lr{{ learning_rate }}",
         )
-        names = generator.list_job_names()
+        names = [item['job_name'] for item in generator.plan(output_dir='.')]
         assert len(names) == 2
         assert "job_lr0.01" in names
         assert "job_lr0.1" in names
@@ -492,7 +492,7 @@ echo "Batch size: {{ batch_size }}"
                 yaml.dump(spec_data, f)
 
             generator = JobGenerator.from_spec(spec_path)
-            assert generator.count_jobs() == 1
+            assert len(generator.plan(output_dir='.')) == 1
 
     def test_generator_from_spec_renders_job_subdir_with_collection_context(self, template_dir):
         """Templated job_subdir should resolve with collection and vars context."""
@@ -673,9 +673,9 @@ echo "Batch size: {{ batch_size }}"
                 yaml.dump(spec_data, f)
 
             generator = JobGenerator.from_spec(spec_path)
-            assert generator.count_jobs() == 1
-            assert generator.list_job_names() == ["job_parsed_0.1"]
-            preview = generator.preview(0)
+            assert len(generator.plan(output_dir='.')) == 1
+            assert [item['job_name'] for item in generator.plan(output_dir='.')] == ["job_parsed_0.1"]
+            preview = _preview(generator, 0)
             assert "--partition=parsed" in preview
             assert "Learning rate: 0.1" in preview
             assert "Batch size: 128" in preview
@@ -712,9 +712,9 @@ echo "Batch size: {{ batch_size }}"
                 yaml.dump(spec_data, f)
 
             generator = JobGenerator.from_spec(spec_path)
-            assert generator.count_jobs() == 2
-            assert generator.list_job_names() == ["trial_0", "trial_1"]
-            preview = generator.preview(1)
+            assert len(generator.plan(output_dir='.')) == 2
+            assert [item['job_name'] for item in generator.plan(output_dir='.')] == ["trial_0", "trial_1"]
+            preview = _preview(generator, 1)
             assert "Learning rate: 0.1" in preview
             assert "Batch size: 32" in preview
 
@@ -752,8 +752,8 @@ echo "Batch size: {{ batch_size }}"
                 yaml.dump(spec_data, f)
 
             generator = JobGenerator.from_spec(spec_path)
-            assert generator.count_jobs() == 1
-            preview = generator.preview(0)
+            assert len(generator.plan(output_dir='.')) == 1
+            preview = _preview(generator, 0)
             assert "--partition=high_lr" in preview
 
     def test_generator_preview(self, template_dir):
@@ -766,7 +766,7 @@ echo "Batch size: {{ batch_size }}"
             },
             slurm_defaults={"partition": "gpu", "time": "1:00:00"},
         )
-        preview = generator.preview(0)
+        preview = _preview(generator, 0)
         assert "#!/bin/bash" in preview
         assert "--partition=gpu" in preview
         assert "Learning rate: 0.01" in preview
@@ -853,3 +853,8 @@ class TestLoadJobSpec:
         """Test loading nonexistent file raises error."""
         with pytest.raises(FileNotFoundError):
             load_job_spec("/nonexistent/path.yaml")
+
+
+def _preview(generator, index=0):
+    item = generator.plan(output_dir=".")[index]
+    return generator.render_script(item["parameters"], item["job_name"])
