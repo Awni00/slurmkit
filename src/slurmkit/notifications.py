@@ -2,32 +2,31 @@
 Notification utilities for job lifecycle events.
 
 This module provides:
-- Notification route parsing from configuration
-- Job context lookup from collection metadata
-- Collection-final report generation and deduplication
-- Canonical payload generation for webhook notifications
-- Slack/Discord adapters with human-readable summaries
-- HTTP delivery with bounded retries
+- Effective notification settings (global config + collection spec overrides)
+- Notification route parsing and selection
+- Job/collection context lookup from collection metadata
+- Collection-final finality, reports and de-duplication (claim -> send -> mark)
+- Canonical payloads for webhook notifications
+- Slack/Discord/email/webhook delivery with bounded retries
 """
 
 from __future__ import annotations
 
 import copy
-import fcntl
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import re
 import smtplib
 import socket
+import sys
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -39,35 +38,66 @@ from slurmkit.collections import (
     JOB_STATE_PENDING,
     JOB_STATE_RUNNING,
     JOB_STATE_UNKNOWN,
-    collection_id_to_relative_path,
 )
 from slurmkit.config import Config, get_config
 from slurmkit.notification_formatters import (
+    CHAT_MESSAGE_LIMITS,
+    COLLECTION_EVENTS,
+    EVENT_COLLECTION_COMPLETED,
+    EVENT_COLLECTION_FAILED,
+    EVENT_JOB_COMPLETED,
+    EVENT_JOB_FAILED,
+    EVENT_TEST,
     apply_formatter_callback,
-    render_default_chat,
+    fit_chat_message,
     render_default_email_body,
     render_default_email_subject,
     resolve_formatter_callback_path,
     resolve_global_formatter_callback,
+    truncate_message,
 )
-from slurmkit.slurm import find_job_output
+from slurmkit.slurm import classify_state, find_job_output
+from slurmkit.utils.time import now, now_iso, parse_ts
 
 try:
     import requests
 except ImportError:  # pragma: no cover - guarded by packaging dependency
     requests = None
 
+__all__ = [
+    "COLLECTION_EVENTS",
+    "EVENT_COLLECTION_COMPLETED",
+    "EVENT_COLLECTION_FAILED",
+    "EVENT_JOB_COMPLETED",
+    "EVENT_JOB_FAILED",
+    "EVENT_TEST",
+    "NotificationConfigError",
+    "NotificationService",
+]
 
 ROUTE_TYPES = {"webhook", "slack", "discord", "email"}
-DEFAULT_EVENT_FAILED = "job_failed"
-EVENT_JOB_COMPLETED = "job_completed"
-EVENT_JOB_FAILED = "job_failed"
-EVENT_COLLECTION_COMPLETED = "collection_completed"
-EVENT_COLLECTION_FAILED = "collection_failed"
-EVENT_TEST = "test_notification"
+DEFAULT_EVENT_FAILED = EVENT_JOB_FAILED
 SCHEMA_VERSION = "v1"
+COLLECTION_ENV_VAR = "SLURMKIT_COLLECTION"
+# A collection-final claim older than this is treated as abandoned (the claiming
+# process died mid-send) and may be taken over by a later trigger.
+CLAIM_TTL_SECONDS = 15 * 60
+# Upper bound on how long one Retry-After response may make us wait.
+MAX_RETRY_AFTER_SECONDS = 30.0
+_TERMINAL = (JOB_STATE_COMPLETED, JOB_STATE_FAILED)
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_EMPTY_JOB = {
+    "job_id": None,
+    "job_name": None,
+    "exit_code": None,
+    "state": None,
+    "submitted_at": None,
+    "started_at": None,
+    "completed_at": None,
+    "output_path": None,
+    "output_tail": None,
+}
 
 
 class NotificationConfigError(ValueError):
@@ -83,6 +113,26 @@ class NotificationDefaults:
     max_attempts: int
     backoff_seconds: float
     output_tail_lines: int
+
+
+@dataclass
+class CollectionFinalConfig:
+    """Config settings for collection-final reporting."""
+
+    attempt_mode: str
+    min_support: int
+    top_k: int
+    include_failed_output_tail_lines: int
+
+
+@dataclass
+class NotificationSettings:
+    """Effective notification settings for one collection (or the global config)."""
+
+    raw: Dict[str, Any]
+    defaults: NotificationDefaults
+    collection_final: CollectionFinalConfig
+    warnings: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -135,11 +185,13 @@ class DeliveryResult:
 
 @dataclass
 class CollectionResolution:
-    """Resolution result for finding a collection from a job ID."""
+    """Collection (and matching job/attempt) resolved for a job ID."""
 
     collection: Optional[Collection]
     context_source: str
     warnings: List[str]
+    job: Optional[Dict[str, Any]] = None
+    attempt: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -153,82 +205,48 @@ class CollectionFinality:
     warnings: List[str] = field(default_factory=list)
 
 
-@dataclass
-class CollectionFinalConfig:
-    """Config settings for collection-final reporting."""
+class _SendError(Exception):
+    """One failed delivery attempt."""
 
-    attempt_mode: str
-    min_support: int
-    top_k: int
-    include_failed_output_tail_lines: int
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        retryable: bool = True,
+        retry_after: Optional[float] = None,
+    ):
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
+        self.retry_after = retry_after
 
 
-
-def _now_iso() -> str:
-    """Return current timestamp in ISO format."""
-    return datetime.now().isoformat(timespec="seconds")
+# --------------------------------------------------------------------------- helpers
 
 
-
-def _normalize_events(value: Any, fallback: Optional[List[str]] = None) -> List[str]:
-    """Normalize event configuration values."""
-    if fallback is None:
-        fallback = [DEFAULT_EVENT_FAILED]
-
-    if value is None:
-        events = list(fallback)
-    elif isinstance(value, str):
+def _normalize_events(value: Any, fallback: List[str]) -> List[str]:
+    """Normalize event configuration values (deduplicated, order-preserving)."""
+    if isinstance(value, str):
         events = [value]
     elif isinstance(value, list):
         events = [str(x) for x in value if str(x).strip()]
     else:
-        events = list(fallback)
-
-    deduped = []
-    seen = set()
-    for event in events:
-        if event in seen:
-            continue
-        seen.add(event)
-        deduped.append(event)
-
-    return deduped or list(fallback)
+        events = []
+    return list(dict.fromkeys(events)) or list(fallback)
 
 
-
-def _to_positive_float(value: Any, default: float) -> float:
-    """Convert value to positive float with default fallback."""
+def _number(value: Any, default: Any, cast: Callable = float, *, allow_zero: bool = False) -> Any:
+    """Convert ``value`` to a positive number (or zero when allowed); else ``default``."""
     try:
-        parsed = float(value)
+        parsed = cast(value)
     except (TypeError, ValueError):
         return default
-    return parsed if parsed > 0 else default
+    return parsed if parsed > 0 or (allow_zero and parsed == 0) else default
 
 
-
-def _to_non_negative_float(value: Any, default: float) -> float:
-    """Convert value to non-negative float with default fallback."""
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed >= 0 else default
-
-
-
-def _to_positive_int(value: Any, default: int) -> int:
-    """Convert value to positive int with default fallback."""
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
-
-
-def _to_bool(value: Any, default: bool) -> bool:
+def _to_bool(value: Any, default: Any) -> Any:
     """Convert common scalar values to bool with default fallback."""
-    if value is None:
-        return default
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -242,106 +260,113 @@ def _to_bool(value: Any, default: bool) -> bool:
     return default
 
 
-
-def _interpolate_env_string(value: str) -> str:
-    """Resolve ${VAR} placeholders from environment variables."""
-
-    def replace(match: re.Match) -> str:
-        var_name = match.group(1)
-        var_value = os.environ.get(var_name)
-        if var_value is None:
-            raise NotificationConfigError(
-                f"Missing environment variable '{var_name}' required by notification config."
-            )
-        return var_value
-
-    return _ENV_PATTERN.sub(replace, value)
-
+def _mapping(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _interpolate_env(value: Any) -> Any:
     """Recursively resolve ${VAR} placeholders for strings/dicts/lists."""
     if isinstance(value, str):
-        return _interpolate_env_string(value)
+
+        def replace(match: re.Match) -> str:
+            var_value = os.environ.get(match.group(1))
+            if var_value is None:
+                raise NotificationConfigError(
+                    f"Missing environment variable '{match.group(1)}' required by notification config."
+                )
+            return var_value
+
+        return _ENV_PATTERN.sub(replace, value)
     if isinstance(value, list):
         return [_interpolate_env(item) for item in value]
     if isinstance(value, dict):
-        resolved: Dict[str, Any] = {}
-        for key, item in value.items():
-            resolved[str(key)] = _interpolate_env(item)
-        return resolved
+        return {str(key): _interpolate_env(item) for key, item in value.items()}
     return value
 
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-merge dictionaries with override precedence and list replacement."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
 
 
 def _read_output_tail(path: Path, lines: int) -> Optional[str]:
     """Read the trailing lines from an output file."""
-    if not path.exists():
+    if lines <= 0 or not path.exists():
         return None
-
     try:
         content = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
-
-    if lines <= 0:
-        return None
-    return "\n".join(content[-lines:]) if content else ""
+    return "\n".join(content[-lines:])
 
 
-
-def _match_collection_job(
+def _find_attempt(
     collection: Collection,
     job_id: str,
-) -> Optional[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]]:
-    """Find a primary or resubmission attempt by job ID."""
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Find the (job, attempt) whose attempt has ``job_id``."""
     for job in collection.jobs:
-        attempts = job.get("attempts", [])
-        if attempts and attempts[0].get("job_id") == job_id:
-            return job, None
-        for attempt in attempts[1:]:
-            if attempt.get("job_id") == job_id:
+        for attempt in job.get("attempts", []):
+            if str(attempt.get("job_id")) == str(job_id):
                 return job, attempt
-
     return None
 
 
-
-def _normalize_slurm_state(state: Optional[str]) -> str:
-    """Normalize raw SLURM state into toolkit-level categories."""
-    if state is None:
-        return JOB_STATE_UNKNOWN
-
-    state_upper = str(state).upper()
-    if state_upper in ("PENDING", "REQUEUED", "SUSPENDED"):
-        return JOB_STATE_PENDING
-    if state_upper in ("RUNNING", "COMPLETING"):
-        return JOB_STATE_RUNNING
-    if state_upper == "COMPLETED":
-        return JOB_STATE_COMPLETED
-    if state_upper in (
-        "FAILED",
-        "CANCELLED",
-        "TIMEOUT",
-        "NODE_FAIL",
-        "PREEMPTED",
-        "OUT_OF_MEMORY",
-    ):
-        return JOB_STATE_FAILED
-    return JOB_STATE_UNKNOWN
+def _collection_summary(collection: Collection) -> Dict[str, Any]:
+    return {
+        "name": collection.name,
+        "description": collection.description,
+        "parameters": collection.parameters,
+    }
 
 
+def _envelope(
+    event: str,
+    *,
+    job: Optional[Dict[str, Any]] = None,
+    collection: Optional[Dict[str, Any]] = None,
+    context_source: str = "env_only",
+    **extra: Any,
+) -> Dict[str, Any]:
+    """Build the canonical v1 payload envelope shared by every event."""
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "event": event,
+        "generated_at": now_iso(),
+        "context_source": context_source,
+        "job": {**_EMPTY_JOB, **(job or {})},
+        "collection": collection,
+        "host": {"hostname": socket.gethostname()},
+        "meta": {"route_name": None, "route_type": None},
+    }
+    payload.update(extra)
+    return payload
 
-def _collection_final_meta(collection: Collection) -> Dict[str, Any]:
-    """Get mutable metadata namespace for collection-final notifications."""
+
+def _final_meta(collection: Collection) -> Dict[str, Any]:
+    """Mutable metadata namespace for collection-final notifications."""
     if not isinstance(collection.notifications, dict):
         collection.notifications = {}
-    final_meta = collection.notifications.get("collection_final")
-    if not isinstance(final_meta, dict):
-        final_meta = {}
-        collection.notifications["collection_final"] = final_meta
+    meta = collection.notifications.get("collection_final")
+    if not isinstance(meta, dict):
+        meta = collection.notifications["collection_final"] = {}
+    return meta
 
-    return final_meta
+
+def _retry_after(response: Any) -> Optional[float]:
+    try:
+        return max(float(response.headers.get("Retry-After")), 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+# --------------------------------------------------------------------------- service
 
 
 class NotificationService:
@@ -352,225 +377,104 @@ class NotificationService:
         config: Optional[Config] = None,
         collection_manager: Optional[CollectionManager] = None,
     ):
-        if config is None:
-            config = get_config()
-        self.config = config
-        self.collection_manager = collection_manager or CollectionManager(config=config)
-        self._emitted_config_warnings: set = set()
+        self.config = config if config is not None else get_config()
+        self.collection_manager = collection_manager or CollectionManager(config=self.config)
+        self._settings_cache: Dict[Any, NotificationSettings] = {}
 
-    def _append_config_warning(
-        self,
-        warnings: Optional[List[str]],
-        key: str,
-        message: str,
-    ) -> None:
-        """Append warning once per service instance when sink is provided."""
-        if warnings is None:
-            return
-        if key in self._emitted_config_warnings:
-            return
-        self._emitted_config_warnings.add(key)
-        warnings.append(message)
+    @property
+    def _project_root(self) -> Path:
+        return Path(getattr(self.config, "project_root", None) or Path.cwd())
 
-    def _deep_merge_dicts(
-        self,
-        base: Dict[str, Any],
-        override: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """Deep-merge dictionaries with override precedence and list replacement."""
-        merged = copy.deepcopy(base)
-        for key, value in override.items():
-            if (
-                key in merged
-                and isinstance(merged[key], dict)
-                and isinstance(value, dict)
-            ):
-                merged[key] = self._deep_merge_dicts(merged[key], value)
-            else:
-                merged[key] = copy.deepcopy(value)
-        return merged
+    # ------------------------------------------------------------- settings
 
-    def _collection_spec_path(
+    def _spec_path(self, collection: Collection) -> Optional[Path]:
+        """Resolve the generation spec path recorded on a collection."""
+        generation = collection.generation if isinstance(collection.generation, dict) else {}
+        raw = str(generation.get("spec_path") or "").strip()
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        return path if path.is_absolute() else self._project_root / path
+
+    def _spec_override(
         self,
         collection: Collection,
-    ) -> Optional[Path]:
-        """Resolve configured spec path for collection generation metadata."""
-        generation_meta = collection.generation if isinstance(collection.generation, dict) else None
-        if not isinstance(generation_meta, dict):
-            return None
-
-        raw_path = generation_meta.get("spec_path")
-        if raw_path is None:
-            return None
-
-        raw_str = str(raw_path).strip()
-        if not raw_str:
-            return None
-
-        path = Path(raw_str).expanduser()
-        if path.is_absolute():
-            return path
-
-        project_root = getattr(self.config, "project_root", Path.cwd())
-        return Path(project_root) / path
-
-    def _load_collection_spec_notifications(
-        self,
-        collection_name: Optional[str],
-        warnings: Optional[List[str]] = None,
+        spec_path: Path,
+        warnings: List[str],
     ) -> Optional[Dict[str, Any]]:
-        """Load optional top-level notifications override from collection spec."""
-        if not collection_name:
-            return None
-
-        try:
-            collection = self.collection_manager.load(collection_name)
-        except Exception as exc:
-            self._append_config_warning(
-                warnings,
-                f"{collection_name}:load_collection",
-                f"Failed to load collection '{collection_name}' for spec-based notification overrides: {exc}",
-            )
-            return None
-
-        spec_path = self._collection_spec_path(collection)
-        if spec_path is None:
-            return None
-
+        """Load the optional top-level ``notifications`` block of a collection's spec."""
+        where = f"for collection '{collection.name}' at {spec_path}"
+        fallback = "falling back to global notifications config."
         if not spec_path.exists():
-            self._append_config_warning(
-                warnings,
-                f"{collection_name}:{spec_path}:missing_spec",
-                (
-                    f"Spec file not found for collection '{collection_name}' at {spec_path}; "
-                    "falling back to global notifications config."
-                ),
-            )
+            warnings.append(f"Spec file not found {where}; {fallback}")
             return None
-
         try:
-            with open(spec_path, "r") as f:
-                spec_data = yaml.safe_load(f) or {}
+            with open(spec_path, "r") as handle:
+                spec_data = yaml.safe_load(handle) or {}
         except (yaml.YAMLError, OSError) as exc:
-            self._append_config_warning(
-                warnings,
-                f"{collection_name}:{spec_path}:invalid_spec",
-                (
-                    f"Failed to read spec file for collection '{collection_name}' at {spec_path}: {exc}; "
-                    "falling back to global notifications config."
-                ),
-            )
+            warnings.append(f"Failed to read spec file {where}: {exc}; {fallback}")
             return None
-
         if not isinstance(spec_data, dict):
-            self._append_config_warning(
-                warnings,
-                f"{collection_name}:{spec_path}:root_not_mapping",
-                (
-                    f"Spec file for collection '{collection_name}' at {spec_path} must be a mapping; "
-                    "falling back to global notifications config."
-                ),
-            )
+            warnings.append(f"Spec file {where} must be a mapping; {fallback}")
             return None
-
-        if "notifications" not in spec_data:
-            return None
-
         override = spec_data.get("notifications")
-        if override is None:
+        if override is not None and not isinstance(override, dict):
+            warnings.append(f"Spec file notifications block {where} must be a mapping; {fallback}")
             return None
-        if not isinstance(override, dict):
-            self._append_config_warning(
-                warnings,
-                f"{collection_name}:{spec_path}:notifications_not_mapping",
-                (
-                    f"Spec file notifications block for collection '{collection_name}' at {spec_path} "
-                    "must be a mapping; falling back to global notifications config."
-                ),
-            )
-            return None
-
         return override
 
-    def _effective_notifications_config(
-        self,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        """Resolve effective notifications config with collection-spec overrides."""
-        global_notifications = self.config.get("notifications", {}) or {}
-        if not isinstance(global_notifications, dict):
-            global_notifications = {}
+    def settings(self, collection: Optional[Collection] = None) -> NotificationSettings:
+        """Effective settings: global config deep-merged with the collection spec (cached)."""
+        spec_path = self._spec_path(collection) if collection is not None else None
+        key = (collection.name, str(spec_path)) if spec_path is not None else None
+        if key in self._settings_cache:
+            return self._settings_cache[key]
 
-        override = self._load_collection_spec_notifications(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        if override is None:
-            return copy.deepcopy(global_notifications)
-        return self._deep_merge_dicts(global_notifications, override)
+        warnings: List[str] = []
+        raw = copy.deepcopy(_mapping(self.config.get("notifications", {})))
+        if spec_path is not None:
+            override = self._spec_override(collection, spec_path, warnings)
+            if override:
+                raw = _deep_merge(raw, override)
 
-    def get_defaults(
-        self,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
-    ) -> NotificationDefaults:
-        """Get normalized notification defaults from effective config."""
-        notifications_cfg = self._effective_notifications_config(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        defaults_raw = notifications_cfg.get("defaults", {}) or {}
-        events = _normalize_events(defaults_raw.get("events"), fallback=[DEFAULT_EVENT_FAILED])
-
-        return NotificationDefaults(
-            events=events,
-            timeout_seconds=_to_positive_float(defaults_raw.get("timeout_seconds"), 5.0),
-            max_attempts=_to_positive_int(defaults_raw.get("max_attempts"), 3),
-            backoff_seconds=_to_non_negative_float(defaults_raw.get("backoff_seconds"), 0.5),
-            output_tail_lines=_to_positive_int(defaults_raw.get("output_tail_lines"), 40),
-        )
-
-    def get_collection_final_config(
-        self,
-        collection: Optional[Collection] = None,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
-    ) -> CollectionFinalConfig:
-        """Get normalized configuration for collection-final reporting."""
-        resolved_collection_name = collection_name
-        if collection is not None:
-            resolved_collection_name = collection.name
-        notifications_cfg = self._effective_notifications_config(
-            collection_name=resolved_collection_name,
-            warnings=warnings,
-        )
-        raw = notifications_cfg.get("collection_final", {}) or {}
-        attempt_mode = str(raw.get("attempt_mode", "latest")).strip().lower()
-        if attempt_mode not in ("primary", "latest"):
-            attempt_mode = "latest"
-
-        return CollectionFinalConfig(
-            attempt_mode=attempt_mode,
-            min_support=_to_positive_int(raw.get("min_support"), 3),
-            top_k=_to_positive_int(raw.get("top_k"), 10),
-            include_failed_output_tail_lines=_to_positive_int(
-                raw.get("include_failed_output_tail_lines"),
-                20,
+        defaults_raw = _mapping(raw.get("defaults"))
+        final_raw = _mapping(raw.get("collection_final"))
+        attempt_mode = str(final_raw.get("attempt_mode", "latest")).strip().lower()
+        settings = NotificationSettings(
+            raw=raw,
+            defaults=NotificationDefaults(
+                events=_normalize_events(defaults_raw.get("events"), [DEFAULT_EVENT_FAILED]),
+                timeout_seconds=_number(defaults_raw.get("timeout_seconds"), 5.0),
+                max_attempts=_number(defaults_raw.get("max_attempts"), 3, int),
+                backoff_seconds=_number(defaults_raw.get("backoff_seconds"), 0.5, allow_zero=True),
+                output_tail_lines=_number(defaults_raw.get("output_tail_lines"), 40, int, allow_zero=True),
             ),
+            collection_final=CollectionFinalConfig(
+                attempt_mode=attempt_mode if attempt_mode in ("primary", "latest") else "latest",
+                min_support=_number(final_raw.get("min_support"), 3, int),
+                top_k=_number(final_raw.get("top_k"), 10, int),
+                include_failed_output_tail_lines=_number(
+                    final_raw.get("include_failed_output_tail_lines"), 20, int, allow_zero=True
+                ),
+            ),
+            warnings=warnings,
         )
+        self._settings_cache[key] = settings
+        return settings
+
+    # --------------------------------------------------------------- routes
 
     def _parse_route(
         self,
         raw_route: Dict[str, Any],
+        name: str,
+        events: List[str],
         defaults: NotificationDefaults,
         global_formatter_callback: Optional[str],
     ) -> Tuple[NotificationRoute, Optional[str]]:
-        """Validate and normalize a single notification route."""
-        name = str(raw_route.get("name", "")).strip()
+        """Validate and normalize one (already selected) notification route."""
         if not name:
             raise NotificationConfigError("Route is missing required field 'name'.")
-
         route_type = str(raw_route.get("type", "webhook")).strip().lower()
         if route_type not in ROUTE_TYPES:
             raise NotificationConfigError(
@@ -578,194 +482,122 @@ class NotificationService:
                 f"Supported: {', '.join(sorted(ROUTE_TYPES))}."
             )
 
-        enabled = bool(raw_route.get("enabled", True))
+        def required(key: str) -> str:
+            raw_value = raw_route.get(key)
+            if raw_value is None or str(raw_value).strip() == "":
+                raise NotificationConfigError(
+                    f"Route '{name}' of type 'email' is missing required field '{key}'."
+                )
+            value = str(_interpolate_env(raw_value)).strip()
+            if not value:
+                raise NotificationConfigError(f"Route '{name}' field '{key}' resolved to an empty value.")
+            return value
 
-        email_to: List[str] = []
-        email_from: Optional[str] = None
-        smtp_host: Optional[str] = None
-        smtp_port = 587
-        smtp_username: Optional[str] = None
-        smtp_password: Optional[str] = None
-        smtp_starttls = True
-        smtp_ssl = False
+        def optional(key: str) -> Optional[str]:
+            raw_value = raw_route.get(key)
+            if raw_value is None or str(raw_value).strip() == "":
+                return None
+            return str(_interpolate_env(raw_value)).strip() or None
 
+        extra: Dict[str, Any] = {}
+        url = ""
+        headers: Dict[str, str] = {}
         if route_type == "email":
-            if "url" in raw_route:
-                raise NotificationConfigError(
-                    f"Route '{name}' of type 'email' must not define field 'url'."
-                )
-            if "headers" in raw_route:
-                raise NotificationConfigError(
-                    f"Route '{name}' of type 'email' must not define field 'headers'."
-                )
-
+            for forbidden in ("url", "headers"):
+                if forbidden in raw_route:
+                    raise NotificationConfigError(
+                        f"Route '{name}' of type 'email' must not define field '{forbidden}'."
+                    )
             raw_to = raw_route.get("to")
             if raw_to is None:
-                raise NotificationConfigError(
-                    f"Route '{name}' of type 'email' is missing required field 'to'."
-                )
+                raise NotificationConfigError(f"Route '{name}' of type 'email' is missing required field 'to'.")
             resolved_to = _interpolate_env(raw_to)
-            candidates: List[str] = []
             if isinstance(resolved_to, str):
-                candidates = [part.strip() for part in resolved_to.split(",") if part.strip()]
-            elif isinstance(resolved_to, list):
-                for entry in resolved_to:
-                    for part in str(entry).split(","):
-                        trimmed = part.strip()
-                        if trimmed:
-                            candidates.append(trimmed)
-            else:
-                raise NotificationConfigError(
-                    f"Route '{name}' field 'to' must be a string or list of strings."
+                resolved_to = [resolved_to]
+            if not isinstance(resolved_to, list):
+                raise NotificationConfigError(f"Route '{name}' field 'to' must be a string or list of strings.")
+            email_to = list(
+                dict.fromkeys(
+                    part.strip() for entry in resolved_to for part in str(entry).split(",") if part.strip()
                 )
-            seen_to: set = set()
-            email_to = []
-            for recipient in candidates:
-                if recipient in seen_to:
-                    continue
-                seen_to.add(recipient)
-                email_to.append(recipient)
+            )
             if not email_to:
-                raise NotificationConfigError(
-                    f"Route '{name}' field 'to' must contain at least one recipient."
-                )
+                raise NotificationConfigError(f"Route '{name}' field 'to' must contain at least one recipient.")
 
-            raw_from = raw_route.get("from")
-            if raw_from is None or str(raw_from).strip() == "":
-                raise NotificationConfigError(
-                    f"Route '{name}' of type 'email' is missing required field 'from'."
-                )
-            email_from = str(_interpolate_env(raw_from)).strip()
-            if not email_from:
-                raise NotificationConfigError(
-                    f"Route '{name}' field 'from' resolved to an empty value."
-                )
-
-            raw_smtp_host = raw_route.get("smtp_host")
-            if raw_smtp_host is None or str(raw_smtp_host).strip() == "":
-                raise NotificationConfigError(
-                    f"Route '{name}' of type 'email' is missing required field 'smtp_host'."
-                )
-            smtp_host = str(_interpolate_env(raw_smtp_host)).strip()
-            if not smtp_host:
-                raise NotificationConfigError(
-                    f"Route '{name}' field 'smtp_host' resolved to an empty value."
-                )
-
-            smtp_port = _to_positive_int(
-                _interpolate_env(raw_route.get("smtp_port", 587)),
-                587,
-            )
-            smtp_starttls = _to_bool(
-                _interpolate_env(raw_route.get("smtp_starttls", True)),
-                True,
-            )
-            smtp_ssl = _to_bool(
-                _interpolate_env(raw_route.get("smtp_ssl", False)),
-                False,
-            )
-            if smtp_starttls and smtp_ssl:
-                raise NotificationConfigError(
-                    f"Route '{name}' cannot enable both smtp_starttls and smtp_ssl."
-                )
-
-            raw_username = raw_route.get("smtp_username")
-            raw_password = raw_route.get("smtp_password")
-            if raw_username is not None and str(raw_username).strip() != "":
-                smtp_username = str(_interpolate_env(raw_username)).strip()
-            if raw_password is not None and str(raw_password).strip() != "":
-                smtp_password = str(_interpolate_env(raw_password)).strip()
-            if bool(smtp_username) != bool(smtp_password):
+            # Port 465 is implicit TLS; STARTTLS defaults on only for plain SMTP.
+            port = _number(_interpolate_env(raw_route.get("smtp_port")), None, int)
+            ssl = _to_bool(_interpolate_env(raw_route.get("smtp_ssl")), port == 465)
+            starttls = _to_bool(_interpolate_env(raw_route.get("smtp_starttls")), not ssl)
+            if starttls and ssl:
+                raise NotificationConfigError(f"Route '{name}' cannot enable both smtp_starttls and smtp_ssl.")
+            username, password = optional("smtp_username"), optional("smtp_password")
+            if bool(username) != bool(password):
                 raise NotificationConfigError(
                     f"Route '{name}' must set both smtp_username and smtp_password together."
                 )
-
-            url = ""
-            normalized_headers: Dict[str, str] = {}
+            extra = {
+                "email_to": email_to,
+                "email_from": required("from"),
+                "smtp_host": required("smtp_host"),
+                "smtp_port": port or (465 if ssl else 587),
+                "smtp_username": username,
+                "smtp_password": password,
+                "smtp_starttls": starttls,
+                "smtp_ssl": ssl,
+            }
         else:
             raw_url = raw_route.get("url")
             if raw_url is None or str(raw_url).strip() == "":
                 raise NotificationConfigError(f"Route '{name}' is missing required field 'url'.")
             url = str(_interpolate_env(raw_url))
-
             raw_headers = raw_route.get("headers", {}) or {}
             if not isinstance(raw_headers, dict):
                 raise NotificationConfigError(f"Route '{name}' field 'headers' must be a mapping.")
-            headers = _interpolate_env(raw_headers)
-            normalized_headers = {str(k): str(v) for k, v in headers.items()}
+            headers = {str(k): str(v) for k, v in _interpolate_env(raw_headers).items()}
 
-        events = _normalize_events(raw_route.get("events"), fallback=defaults.events)
-
-        timeout_seconds = _to_positive_float(raw_route.get("timeout_seconds"), defaults.timeout_seconds)
-        max_attempts = _to_positive_int(raw_route.get("max_attempts"), defaults.max_attempts)
-        backoff_seconds = _to_non_negative_float(raw_route.get("backoff_seconds"), defaults.backoff_seconds)
         formatter_callback, formatter_warning = resolve_formatter_callback_path(
             route_config=raw_route,
             route_name=name,
             global_callback_path=global_formatter_callback,
         )
-
-        return NotificationRoute(
+        route = NotificationRoute(
             name=name,
             route_type=route_type,
             url=url,
-            enabled=enabled,
+            enabled=True,
             events=events,
-            headers=normalized_headers,
-            timeout_seconds=timeout_seconds,
-            max_attempts=max_attempts,
-            backoff_seconds=backoff_seconds,
-            email_to=email_to,
-            email_from=email_from,
-            smtp_host=smtp_host,
-            smtp_port=smtp_port,
-            smtp_username=smtp_username,
-            smtp_password=smtp_password,
-            smtp_starttls=smtp_starttls,
-            smtp_ssl=smtp_ssl,
+            headers=headers,
+            timeout_seconds=_number(raw_route.get("timeout_seconds"), defaults.timeout_seconds),
+            max_attempts=_number(raw_route.get("max_attempts"), defaults.max_attempts, int),
+            backoff_seconds=_number(raw_route.get("backoff_seconds"), defaults.backoff_seconds, allow_zero=True),
             formatter_callback=formatter_callback,
-        ), formatter_warning
+            **extra,
+        )
+        return route, formatter_warning
 
     def resolve_routes(
         self,
         event: Optional[str],
         route_names: Optional[List[str]] = None,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
+        collection: Optional[Collection] = None,
     ) -> RouteResolution:
         """
-        Resolve routes by event and optional route-name filtering.
+        Select routes for ``event`` (None = no event filter) and optional route names.
 
-        Args:
-            event: Event name for filtering. If None, no event filtering is applied.
-            route_names: Optional allow-list of route names.
-            collection_name: Optional collection name for spec-level overrides.
-            warnings: Optional list to receive config fallback warnings.
-
-        Returns:
-            RouteResolution with routes, parsing errors, skipped route names, and warnings.
+        Routes are filtered by name, ``enabled`` and ``events`` *before* they are
+        validated, so a disabled or unsubscribed route with a missing ${VAR}
+        never produces an error.
         """
-        notifications_cfg = self._effective_notifications_config(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        defaults = self.get_defaults(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        global_formatter_callback, global_formatter_warning = resolve_global_formatter_callback(
-            notifications_cfg=notifications_cfg
-        )
-        raw_routes = notifications_cfg.get("routes", []) or []
+        settings = self.settings(collection)
+        global_formatter, global_warning = resolve_global_formatter_callback(settings.raw)
+        warnings = [global_warning] if global_warning else []
+        raw_routes = settings.raw.get("routes", []) or []
         if not isinstance(raw_routes, list):
-            unresolved_warnings: List[str] = []
-            if global_formatter_warning:
-                unresolved_warnings.append(global_formatter_warning)
             return RouteResolution(
                 routes=[],
                 errors=["Configuration key 'notifications.routes' must be a list."],
                 skipped=[],
-                warnings=unresolved_warnings,
+                warnings=warnings,
             )
 
         selected = set(route_names or [])
@@ -773,279 +605,197 @@ class NotificationService:
         routes: List[NotificationRoute] = []
         errors: List[str] = []
         skipped: List[str] = []
-        route_warnings: List[str] = []
-        if global_formatter_warning:
-            route_warnings.append(global_formatter_warning)
-
         for idx, raw in enumerate(raw_routes):
             if not isinstance(raw, dict):
                 if not selected:
                     errors.append(f"Route entry at index {idx} must be a mapping.")
                 continue
-
-            raw_name = str(raw.get("name", "")).strip()
-            if raw_name:
-                known_names.add(raw_name)
-
-            # When an explicit route allow-list is provided, only validate selected
-            # routes so unrelated routes do not block targeted sends/tests.
-            if selected and raw_name not in selected:
-                if raw_name:
-                    skipped.append(raw_name)
+            name = str(raw.get("name", "")).strip()
+            known_names.add(name)
+            events = _normalize_events(raw.get("events"), settings.defaults.events)
+            if (
+                (selected and name not in selected)
+                or not _to_bool(raw.get("enabled"), True)
+                or (event is not None and event not in events)
+            ):
+                if name:
+                    skipped.append(name)
                 continue
-
             try:
-                route, parse_warning = self._parse_route(
-                    raw,
-                    defaults,
-                    global_formatter_callback=global_formatter_callback,
-                )
+                route, warning = self._parse_route(raw, name, events, settings.defaults, global_formatter)
             except NotificationConfigError as exc:
                 errors.append(str(exc))
                 continue
-            if parse_warning:
-                route_warnings.append(parse_warning)
-
-            known_names.add(route.name)
-
-            if selected and route.name not in selected:
-                skipped.append(route.name)
-                continue
-            if not route.enabled:
-                skipped.append(route.name)
-                continue
-            if event is not None and event not in route.events:
-                skipped.append(route.name)
-                continue
-
+            if warning:
+                warnings.append(warning)
             routes.append(route)
 
-        if selected:
-            unknown = sorted(selected - known_names)
-            for name in unknown:
-                errors.append(f"Unknown notification route '{name}'.")
+        errors.extend(f"Unknown notification route '{name}'." for name in sorted(selected - known_names))
+        return RouteResolution(
+            routes=routes,
+            errors=errors,
+            skipped=skipped,
+            warnings=list(dict.fromkeys(warnings)),
+        )
 
-        deduped_warnings: List[str] = []
-        seen_warnings: set = set()
-        for message in route_warnings:
-            if message in seen_warnings:
-                continue
-            seen_warnings.add(message)
-            deduped_warnings.append(message)
-
-        return RouteResolution(routes=routes, errors=errors, skipped=skipped, warnings=deduped_warnings)
+    # -------------------------------------------------------------- context
 
     def resolve_collection_for_job(
         self,
         job_id: str,
         collection_name: Optional[str] = None,
     ) -> CollectionResolution:
-        """Resolve a collection by explicit name or job-id lookup across collections."""
-        warnings: List[str] = []
+        """Find the collection tracking ``job_id``.
 
+        Order: explicit ``collection_name``; then ``$SLURMKIT_COLLECTION`` (used
+        only if it really tracks the job); then a scan of every collection.
+        """
+        manager = self.collection_manager
         if collection_name:
-            if not self.collection_manager.exists(collection_name):
-                return CollectionResolution(
-                    collection=None,
-                    context_source="env_only",
-                    warnings=[f"Collection '{collection_name}' was not found."],
-                )
+            if not manager.exists(collection_name):
+                return CollectionResolution(None, "env_only", [f"Collection '{collection_name}' was not found."])
             try:
-                return CollectionResolution(
-                    collection=self.collection_manager.load(collection_name),
-                    context_source="collection_match",
-                    warnings=[],
-                )
+                collection = manager.load(collection_name)
             except Exception as exc:
                 return CollectionResolution(
-                    collection=None,
-                    context_source="env_only",
-                    warnings=[f"Failed to load collection '{collection_name}': {exc}"],
+                    None, "env_only", [f"Failed to load collection '{collection_name}': {exc}"]
                 )
+            return CollectionResolution(collection, "collection_match", [], *(_find_attempt(collection, job_id) or ()))
 
-        matches: List[Collection] = []
-        for name in self.collection_manager.list_collections():
+        env_name = os.environ.get(COLLECTION_ENV_VAR, "").strip()
+        if env_name:
             try:
-                collection = self.collection_manager.load(name)
-            except Exception as exc:
-                warnings.append(f"Failed to load collection '{name}': {exc}")
-                continue
+                collection = manager.load(env_name) if manager.exists(env_name) else None
+            except Exception:
+                collection = None
+            match = _find_attempt(collection, job_id) if collection is not None else None
+            if match is not None:
+                return CollectionResolution(collection, "collection_match", [], *match)
 
-            if _match_collection_job(collection, job_id) is not None:
-                matches.append(collection)
-
-        if len(matches) == 1:
+        lookup = manager.resolve_job_id(job_id)
+        warnings = list(lookup.warnings)
+        if len(lookup.matches) == 1:
+            collection = lookup.matches[0].collection
             return CollectionResolution(
-                collection=matches[0],
-                context_source="collection_match",
-                warnings=warnings,
+                collection, "collection_match", warnings, *(_find_attempt(collection, job_id) or ())
             )
-
-        if len(matches) > 1:
-            match_names = sorted(c.name for c in matches)
+        if lookup.matches:
+            names = ", ".join(sorted(match.collection_name for match in lookup.matches))
             warnings.append(
-                f"Job ID '{job_id}' matched multiple collections ({', '.join(match_names)}). "
-                "Pass --collection to disambiguate."
+                f"Job ID '{job_id}' matched multiple collections ({names}). Pass --collection to disambiguate."
             )
-            return CollectionResolution(
-                collection=None,
-                context_source="ambiguous_match",
-                warnings=warnings,
-            )
-
+            return CollectionResolution(None, "ambiguous_match", warnings)
         warnings.append(f"No collection found for job ID '{job_id}'.")
-        return CollectionResolution(collection=None, context_source="env_only", warnings=warnings)
+        return CollectionResolution(None, "env_only", warnings)
 
-    def _resolve_job_context(
+    def build_job_payload(
         self,
         job_id: str,
-        event: str,
-        collection_name: Optional[str] = None,
+        exit_code: int,
+        resolution: CollectionResolution,
         tail_lines: Optional[int] = None,
-    ) -> Tuple[Dict[str, Any], List[str]]:
-        """Resolve job and collection metadata for notifications."""
-        warnings: List[str] = []
-
-        job_name_env = os.environ.get("SLURM_JOB_NAME")
-        context_source = "env_only"
-        collection_payload = None
-
-        matches: List[Tuple[Collection, Dict[str, Any], Optional[Dict[str, Any]]]] = []
-        collection_names: List[str]
-
-        if collection_name:
-            if not self.collection_manager.exists(collection_name):
-                warnings.append(f"Collection '{collection_name}' was not found; using env-only context.")
-                collection_names = []
-            else:
-                collection_names = [collection_name]
-        else:
-            collection_names = self.collection_manager.list_collections()
-
-        for name in collection_names:
-            try:
-                collection = self.collection_manager.load(name)
-            except Exception as exc:
-                warnings.append(f"Failed to load collection '{name}': {exc}")
-                continue
-
-            matched = _match_collection_job(collection, job_id)
-            if matched is None:
-                continue
-            job_entry, resubmission = matched
-            matches.append((collection, job_entry, resubmission))
-
-        selected_job: Optional[Dict[str, Any]] = None
-        selected_resub: Optional[Dict[str, Any]] = None
-        selected_collection: Optional[Collection] = None
-
-        if len(matches) == 1:
-            context_source = "collection_match"
-            selected_collection, selected_job, selected_resub = matches[0]
-            collection_payload = {
-                "name": selected_collection.name,
-                "description": selected_collection.description,
-                "parameters": selected_collection.parameters,
-            }
-        elif len(matches) > 1:
-            context_source = "ambiguous_match"
-            match_names = sorted({m[0].name for m in matches})
-            warnings.append(
-                "Job ID matched multiple collections "
-                f"({', '.join(match_names)}); using env-only context."
-            )
-
-        resolved_cfg_collection_name: Optional[str] = None
-        if selected_collection is not None:
-            resolved_cfg_collection_name = selected_collection.name
-        elif collection_name and collection_names:
-            resolved_cfg_collection_name = collection_name
-
-        defaults = self.get_defaults(
-            collection_name=resolved_cfg_collection_name,
-            warnings=warnings,
-        )
-        tail_n = tail_lines if tail_lines is not None else defaults.output_tail_lines
-
+    ) -> Dict[str, Any]:
+        """Build canonical payload for a job lifecycle event."""
+        event = EVENT_JOB_FAILED if int(exit_code) != 0 else EVENT_JOB_COMPLETED
         derived_state = "FAILED" if event == EVENT_JOB_FAILED else "COMPLETED"
-        job_payload: Dict[str, Any] = {
+        job: Dict[str, Any] = {
             "job_id": job_id,
-            "job_name": job_name_env,
-            "exit_code": None,
+            "job_name": os.environ.get("SLURM_JOB_NAME"),
+            "exit_code": int(exit_code),
             "state": derived_state,
-            "submitted_at": None,
-            "started_at": None,
-            "completed_at": None,
-            "output_path": None,
-            "output_tail": None,
         }
-
-        if selected_job is not None:
-            primary_attempt = selected_job.get("attempts", [])[0] if selected_job.get("attempts") else {}
-            state = primary_attempt.get("state")
-            if selected_resub is not None:
-                state = selected_resub.get("state", state)
-
-            output_path = selected_resub.get("output_path") if selected_resub is not None else primary_attempt.get("output_path")
-            output_path_obj: Optional[Path] = None
-
-            if output_path:
-                candidate = Path(str(output_path))
-                if candidate.exists():
-                    output_path_obj = candidate
-
-            if output_path_obj is None:
+        collection_payload = None
+        context_source = resolution.context_source if resolution.collection is None else "env_only"
+        if resolution.collection is not None and resolution.job is not None:
+            context_source = "collection_match"
+            collection_payload = _collection_summary(resolution.collection)
+            attempt = resolution.attempt or {}
+            stored_state = attempt.get("state")
+            output_path = Path(str(attempt["output_path"])) if attempt.get("output_path") else None
+            if output_path is None or not output_path.exists():
+                output_path = None
                 jobs_dir = self.config.get_path("jobs_dir")
                 if jobs_dir is not None and jobs_dir.exists():
-                    matches_output = find_job_output(job_id, jobs_dir, self.config)
-                    if matches_output:
-                        output_path_obj = matches_output[0]
-
-            job_payload.update(
+                    found = find_job_output(job_id, jobs_dir, self.config)
+                    output_path = found[0] if found else None
+            job.update(
                 {
-                    "job_name": selected_job.get("job_name") or job_name_env,
-                    "state": state or derived_state,
-                    "submitted_at": selected_resub.get("submitted_at") if selected_resub else primary_attempt.get("submitted_at"),
-                    "started_at": (selected_resub or primary_attempt).get("started_at"),
-                    "completed_at": (selected_resub or primary_attempt).get("completed_at"),
-                    "output_path": str(output_path_obj) if output_path_obj else None,
+                    "job_name": resolution.job.get("job_name") or job["job_name"],
+                    # While the trap runs the stored state is usually still RUNNING;
+                    # only trust it once SLURM reports a terminal state.
+                    "state": stored_state if classify_state(stored_state) in _TERMINAL else derived_state,
+                    "submitted_at": attempt.get("submitted_at"),
+                    "started_at": attempt.get("started_at"),
+                    "completed_at": attempt.get("completed_at"),
+                    "output_path": str(output_path) if output_path else None,
                 }
             )
+            if event == EVENT_JOB_FAILED and output_path is not None:
+                tail_n = (
+                    tail_lines
+                    if tail_lines is not None
+                    else self.settings(resolution.collection).defaults.output_tail_lines
+                )
+                job["output_tail"] = _read_output_tail(output_path, tail_n)
 
-            if event == EVENT_JOB_FAILED and output_path_obj is not None:
-                job_payload["output_tail"] = _read_output_tail(output_path_obj, tail_n)
+        return _envelope(
+            event,
+            job=job,
+            collection=collection_payload,
+            context_source=context_source,
+            ai_status="disabled",
+            ai_summary=None,
+        )
 
-        return {
-            "context_source": context_source,
-            "collection": collection_payload,
-            "job": job_payload,
-        }, warnings
+    def build_test_payload(self) -> Dict[str, Any]:
+        """Build synthetic payload for notification route testing."""
+        return _envelope(
+            EVENT_TEST,
+            job={"job_id": os.environ.get("SLURM_JOB_ID"), "job_name": os.environ.get("SLURM_JOB_NAME")},
+        )
 
-    def _effective_row_for_job(
-        self,
-        job: Dict[str, Any],
-        attempt_mode: str,
-    ) -> Dict[str, Any]:
-        """Compute effective job row for primary/latest attempt semantics."""
+    # ------------------------------------------------------ collection final
+
+    @staticmethod
+    def _effective_row(job: Dict[str, Any], attempt_mode: str) -> Dict[str, Any]:
+        """Effective job row for primary/latest attempt semantics."""
         attempts = job.get("attempts", [])
         primary = attempts[0] if attempts else {}
-        effective = primary
-        if attempt_mode == "latest" and attempts:
-            effective = attempts[-1]
-
-        raw_state = effective.get("state")
-        effective_job_id = effective.get("job_id")
-
+        effective = attempts[-1] if attempt_mode == "latest" and attempts else primary
         return {
             "job_name": job.get("job_name"),
-            "job_id": effective_job_id,
-            "state": _normalize_slurm_state(raw_state),
-            "raw_state": raw_state,
+            "job_id": effective.get("job_id"),
+            "state": classify_state(effective.get("state")),
+            "raw_state": effective.get("state"),
             "parameters": job.get("parameters", {}) or {},
             "output_path": effective.get("output_path"),
             "primary_job_id": primary.get("job_id"),
             "resubmission_count": max(len(attempts) - 1, 0),
         }
+
+    @staticmethod
+    def apply_trigger_state(
+        collection: Collection,
+        trigger_job_id: str,
+        trigger_exit_code: Optional[int],
+    ) -> bool:
+        """Record the trigger job's terminal state from its exit code.
+
+        The EXIT trap runs before SLURM marks the job finished, so sacct still
+        reports it RUNNING. Persisting the outcome lets the *last* job of a batch
+        that finished together see every other job as terminal. Returns True when
+        the collection changed.
+        """
+        match = _find_attempt(collection, trigger_job_id)
+        if match is None or trigger_exit_code is None:
+            return False
+        attempt = match[1]
+        if classify_state(attempt.get("state")) in _TERMINAL:
+            return False
+        attempt["state"] = "COMPLETED" if int(trigger_exit_code) == 0 else "FAILED"
+        attempt["completed_at"] = now_iso()  # also stops refresh from re-querying it
+        collection._touch()
+        return True
 
     def evaluate_collection_finality(
         self,
@@ -1054,166 +804,95 @@ class NotificationService:
         trigger_job_id: Optional[str] = None,
         trigger_exit_code: Optional[int] = None,
     ) -> CollectionFinality:
-        """Evaluate terminal status and event type for a collection."""
+        """Evaluate terminal status and event type for a collection.
+
+        If the trigger job is the only active row it is treated as finished
+        (state from ``trigger_exit_code``, or unknown when that is missing).
+        """
         if attempt_mode not in ("primary", "latest"):
             raise ValueError("attempt_mode must be 'primary' or 'latest'")
-
-        effective_rows = [
-            self._effective_row_for_job(job, attempt_mode=attempt_mode)
-            for job in collection.jobs
-        ]
+        rows = [self._effective_row(job, attempt_mode) for job in collection.jobs]
         warnings: List[str] = []
+        active = [row for row in rows if row["state"] in (JOB_STATE_PENDING, JOB_STATE_RUNNING)]
+        if (
+            trigger_job_id is not None
+            and len(active) == 1
+            and str(active[0].get("job_id")) == str(trigger_job_id)
+        ):
+            if trigger_exit_code is None:
+                warnings.append(
+                    "Trigger job is the only active effective row but --trigger-exit-code was not "
+                    "provided; using state='unknown' for finality inference."
+                )
+                active[0]["state"] = JOB_STATE_UNKNOWN
+            else:
+                active[0]["state"] = JOB_STATE_COMPLETED if int(trigger_exit_code) == 0 else JOB_STATE_FAILED
 
-        def _counts_for_rows(rows: List[Dict[str, Any]]) -> Dict[str, int]:
-            counts = {
-                "total": len(rows),
-                JOB_STATE_PENDING: 0,
-                JOB_STATE_RUNNING: 0,
-                JOB_STATE_COMPLETED: 0,
-                JOB_STATE_FAILED: 0,
-                JOB_STATE_UNKNOWN: 0,
-            }
-            for row in rows:
-                state = row["state"]
-                counts[state] = counts.get(state, 0) + 1
-            return counts
-
-        counts = _counts_for_rows(effective_rows)
-
-        terminal = (counts[JOB_STATE_PENDING] + counts[JOB_STATE_RUNNING]) == 0
-        if not terminal and trigger_job_id is not None:
-            active_rows = [
-                row
-                for row in effective_rows
-                if row["state"] in (JOB_STATE_PENDING, JOB_STATE_RUNNING)
-            ]
-            if (
-                len(active_rows) == 1
-                and str(active_rows[0].get("job_id")) == str(trigger_job_id)
-            ):
-                inferred_state: str
-                if trigger_exit_code is None:
-                    inferred_state = JOB_STATE_UNKNOWN
-                    warnings.append(
-                        "Trigger job is the only active effective row but "
-                        "--trigger-exit-code was not provided; using state='unknown' "
-                        "for finality inference."
-                    )
-                elif int(trigger_exit_code) == 0:
-                    inferred_state = JOB_STATE_COMPLETED
-                else:
-                    inferred_state = JOB_STATE_FAILED
-
-                active_rows[0]["state"] = inferred_state
-                counts = _counts_for_rows(effective_rows)
-                terminal = (counts[JOB_STATE_PENDING] + counts[JOB_STATE_RUNNING]) == 0
-
-        event: Optional[str] = None
+        counts = {"total": len(rows)}
+        for state in (JOB_STATE_PENDING, JOB_STATE_RUNNING, JOB_STATE_COMPLETED, JOB_STATE_FAILED, JOB_STATE_UNKNOWN):
+            counts[state] = sum(1 for row in rows if row["state"] == state)
+        terminal = counts[JOB_STATE_PENDING] + counts[JOB_STATE_RUNNING] == 0
+        event = None
         if terminal:
-            has_fail_like = (counts[JOB_STATE_FAILED] + counts[JOB_STATE_UNKNOWN]) > 0
-            event = EVENT_COLLECTION_FAILED if has_fail_like else EVENT_COLLECTION_COMPLETED
-
-        return CollectionFinality(
-            terminal=terminal,
-            event=event,
-            counts=counts,
-            effective_rows=effective_rows,
-            warnings=warnings,
-        )
-
-    def _recommendations_from_finality(self, finality: CollectionFinality, collection_name: str) -> List[str]:
-        """Build concise deterministic recommendations."""
-        recommendations: List[str] = []
-        if not finality.terminal:
-            recommendations.append("Collection is not terminal yet; wait for running/pending jobs to finish.")
-            return recommendations
-
-        fail_like = finality.counts[JOB_STATE_FAILED] + finality.counts[JOB_STATE_UNKNOWN]
-        if fail_like > 0:
-            recommendations.append(
-                f"Review failed/unknown jobs and consider: slurmkit resubmit {collection_name} --filter failed"
-            )
-            recommendations.append(
-                "Run detailed parameter analysis locally: slurmkit collections analyze "
-                f"{collection_name}"
-            )
-        else:
-            recommendations.append("All jobs completed successfully.")
-            recommendations.append(
-                "Review top stable parameter values from the report before launching the next sweep."
-            )
-
-        return recommendations
+            failed = counts[JOB_STATE_FAILED] + counts[JOB_STATE_UNKNOWN] > 0
+            event = EVENT_COLLECTION_FAILED if failed else EVENT_COLLECTION_COMPLETED
+        return CollectionFinality(terminal, event, counts, rows, warnings)
 
     def build_collection_report(
         self,
         collection: Collection,
         trigger_job_id: str,
-        attempt_mode: Optional[str] = None,
-        min_support: Optional[int] = None,
-        top_k: Optional[int] = None,
-        failed_tail_lines: Optional[int] = None,
-        precomputed_finality: Optional[CollectionFinality] = None,
+        finality: CollectionFinality,
+        cfg: Optional[CollectionFinalConfig] = None,
     ) -> Dict[str, Any]:
-        """Build deterministic structured report for collection-final notifications."""
-        cfg = self.get_collection_final_config(collection=collection)
-        effective_attempt_mode = attempt_mode or cfg.attempt_mode
-        effective_min_support = min_support if min_support is not None else cfg.min_support
-        effective_top_k = top_k if top_k is not None else cfg.top_k
-        tail_lines = (
-            failed_tail_lines
-            if failed_tail_lines is not None
-            else cfg.include_failed_output_tail_lines
-        )
-
-        finality = precomputed_finality or self.evaluate_collection_finality(
-            collection,
-            attempt_mode=effective_attempt_mode,
-        )
-
+        """Build deterministic structured report for a terminal collection."""
+        cfg = cfg or self.settings(collection).collection_final
         analysis = collection.analyze_status_by_params(
-            attempt_mode=effective_attempt_mode,
-            min_support=effective_min_support,
-            top_k=effective_top_k,
+            attempt_mode=cfg.attempt_mode,
+            min_support=cfg.min_support,
+            top_k=cfg.top_k,
         )
-
-        failed_rows = [
-            row for row in finality.effective_rows if row["state"] in (JOB_STATE_FAILED, JOB_STATE_UNKNOWN)
-        ]
-
-        failed_jobs: List[Dict[str, Any]] = []
-        for row in failed_rows:
-            output_tail = None
+        failed_jobs = []
+        for row in finality.effective_rows:
+            if row["state"] not in (JOB_STATE_FAILED, JOB_STATE_UNKNOWN):
+                continue
             output_path = row.get("output_path")
-            if output_path and tail_lines > 0:
-                output_tail = _read_output_tail(Path(str(output_path)), tail_lines)
-
             failed_jobs.append(
                 {
                     "job_name": row.get("job_name"),
                     "job_id": row.get("job_id"),
                     "state": row.get("state"),
-                    "exit_code": None,
                     "output_path": output_path,
-                    "output_tail": output_tail,
+                    "output_tail": (
+                        _read_output_tail(Path(str(output_path)), cfg.include_failed_output_tail_lines)
+                        if output_path
+                        else None
+                    ),
                 }
             )
 
-        recommendations = self._recommendations_from_finality(finality, collection.name)
+        counts = finality.counts
+        if counts[JOB_STATE_FAILED] + counts[JOB_STATE_UNKNOWN] > 0:
+            recommendations = [
+                f"Review failed/unknown jobs and consider: slurmkit resubmit {collection.name} --filter failed",
+                f"Run detailed parameter analysis locally: slurmkit collections analyze {collection.name}",
+            ]
+        else:
+            recommendations = [
+                "All jobs completed successfully.",
+                "Review top stable parameter values from the report before launching the next sweep.",
+            ]
 
-        report = {
+        return {
             "collection_name": collection.name,
-            "generated_at": _now_iso(),
+            "generated_at": now_iso(),
             "trigger_job_id": trigger_job_id,
-            "attempt_mode": effective_attempt_mode,
+            "attempt_mode": cfg.attempt_mode,
             "summary": {
-                "total_jobs": finality.counts["total"],
+                "total_jobs": counts["total"],
                 "counts": {
-                    "completed": finality.counts[JOB_STATE_COMPLETED],
-                    "failed": finality.counts[JOB_STATE_FAILED],
-                    "unknown": finality.counts[JOB_STATE_UNKNOWN],
-                    "running": finality.counts[JOB_STATE_RUNNING],
-                    "pending": finality.counts[JOB_STATE_PENDING],
+                    state: counts[state]
+                    for state in (JOB_STATE_COMPLETED, JOB_STATE_FAILED, JOB_STATE_UNKNOWN, JOB_STATE_RUNNING, JOB_STATE_PENDING)
                 },
                 "terminal": finality.terminal,
             },
@@ -1224,274 +903,6 @@ class NotificationService:
             "recommendations": recommendations,
             "effective_rows": finality.effective_rows,
         }
-        return report
-
-    def _ai_callback_config(
-        self,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        """Get normalized AI callback configuration for collection-final reports."""
-        notifications_cfg = self._effective_notifications_config(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        collection_final_cfg = notifications_cfg.get("collection_final", {}) or {}
-        raw = collection_final_cfg.get("ai", {}) or {}
-        return {
-            "enabled": bool(raw.get("enabled", False)),
-            "callback": raw.get("callback"),
-        }
-
-    def _job_ai_callback_config(
-        self,
-        collection_name: Optional[str] = None,
-        warnings: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        """Get normalized AI callback configuration for job notifications."""
-        notifications_cfg = self._effective_notifications_config(
-            collection_name=collection_name,
-            warnings=warnings,
-        )
-        job_cfg = notifications_cfg.get("job", {}) or {}
-        raw = job_cfg.get("ai", {}) or {}
-        return {
-            "enabled": bool(raw.get("enabled", False)),
-            "callback": raw.get("callback"),
-        }
-
-    def _load_callback(self, callback_path: str) -> Callable[[Dict[str, Any]], Any]:
-        """Load python callback from module:function path."""
-        if ":" not in callback_path:
-            raise NotificationConfigError(
-                "AI callback must use 'module.path:function_name' format."
-            )
-
-        module_name, func_name = callback_path.split(":", 1)
-        if not module_name.strip() or not func_name.strip():
-            raise NotificationConfigError(
-                "AI callback must use 'module.path:function_name' format."
-            )
-
-        module = importlib.import_module(module_name.strip())
-        if not hasattr(module, func_name.strip()):
-            raise NotificationConfigError(
-                f"AI callback '{func_name.strip()}' not found in module '{module_name.strip()}'."
-            )
-
-        callback = getattr(module, func_name.strip())
-        if not callable(callback):
-            raise NotificationConfigError(
-                f"AI callback '{callback_path}' is not callable."
-            )
-
-        return callback
-
-    def run_collection_ai_callback(
-        self,
-        report: Dict[str, Any],
-    ) -> Tuple[Optional[str], str, Optional[str]]:
-        """
-        Execute optional AI callback.
-
-        Returns:
-            (ai_summary_markdown, ai_status, warning_message)
-        """
-        collection_name = report.get("collection_name")
-        ai_cfg = self._ai_callback_config(
-            collection_name=str(collection_name) if collection_name else None,
-        )
-        if not ai_cfg["enabled"]:
-            return None, "disabled", None
-
-        callback_path = ai_cfg.get("callback")
-        if callback_path is None or str(callback_path).strip() == "":
-            return None, "unavailable", "AI callback is enabled but callback path is empty."
-
-        try:
-            callback = self._load_callback(str(callback_path))
-            output = callback(copy.deepcopy(report))
-        except Exception as exc:
-            return None, "unavailable", f"AI callback failed: {exc}"
-
-        if isinstance(output, dict):
-            summary = "```json\n" + json.dumps(output, indent=2, default=str) + "\n```"
-        elif isinstance(output, str):
-            summary = output.strip()
-        else:
-            summary = str(output).strip()
-
-        if not summary:
-            return None, "unavailable", "AI callback returned empty output."
-
-        return summary, "available", None
-
-    def run_job_ai_callback(
-        self,
-        payload: Dict[str, Any],
-    ) -> Tuple[Optional[str], str, Optional[str]]:
-        """
-        Execute optional AI callback.
-
-        Returns:
-            (ai_summary_markdown, ai_status, warning_message)
-        """
-        collection_obj = payload.get("collection")
-        collection_name: Optional[str] = None
-        if isinstance(collection_obj, dict):
-            raw_name = collection_obj.get("name")
-            if raw_name:
-                collection_name = str(raw_name)
-
-        ai_cfg = self._job_ai_callback_config(collection_name=collection_name)
-        if not ai_cfg["enabled"]:
-            return None, "disabled", None
-
-        callback_path = ai_cfg.get("callback")
-        if callback_path is None or str(callback_path).strip() == "":
-            return None, "unavailable", "AI callback is enabled but callback path is empty."
-
-        try:
-            callback = self._load_callback(str(callback_path))
-            output = callback(copy.deepcopy(payload))
-        except Exception as exc:
-            return None, "unavailable", f"AI callback failed: {exc}"
-
-        if isinstance(output, dict):
-            summary = "```json\n" + json.dumps(output, indent=2, default=str) + "\n```"
-        elif isinstance(output, str):
-            summary = output.strip()
-        else:
-            summary = str(output).strip()
-
-        if not summary:
-            return None, "unavailable", "AI callback returned empty output."
-
-        return summary, "available", None
-
-    def compute_collection_final_fingerprint(
-        self,
-        collection_name: str,
-        event: str,
-        effective_rows: List[Dict[str, Any]],
-    ) -> str:
-        """Compute stable fingerprint for deduplicating collection-final sends."""
-        snapshot = [
-            {
-                "job_name": row.get("job_name"),
-                "job_id": row.get("job_id"),
-                "state": row.get("state"),
-            }
-            for row in effective_rows
-        ]
-        snapshot.sort(key=lambda item: (str(item.get("job_name")), str(item.get("job_id"))))
-
-        payload = {
-            "collection": collection_name,
-            "event": event,
-            "snapshot": snapshot,
-        }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-
-    def should_skip_collection_final(
-        self,
-        collection: Collection,
-        event: str,
-        fingerprint: str,
-    ) -> bool:
-        """Check persisted dedup marker in collection metadata."""
-        final_meta = _collection_final_meta(collection)
-        return (
-            final_meta.get("last_event") == event
-            and final_meta.get("last_fingerprint") == fingerprint
-        )
-
-    def mark_collection_final_sent(
-        self,
-        collection: Collection,
-        event: str,
-        fingerprint: str,
-        trigger_job_id: str,
-    ) -> None:
-        """Persist dedup marker in collection metadata."""
-        final_meta = _collection_final_meta(collection)
-        final_meta["last_event"] = event
-        final_meta["last_fingerprint"] = fingerprint
-        final_meta["sent_at"] = _now_iso()
-        final_meta["trigger_job_id"] = trigger_job_id
-        collection._touch()
-
-    @contextmanager
-    def collection_lock(
-        self,
-        collection_name: str,
-        timeout_seconds: float = 10.0,
-    ) -> Iterator[None]:
-        """Acquire an exclusive lock for collection-final notification workflow."""
-        lock_dir = self.config.collection_locks_dir
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = (
-            lock_dir / collection_id_to_relative_path(collection_name).with_suffix(".lock")
-        )
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-        start = time.time()
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if (time.time() - start) >= timeout_seconds:
-                        raise TimeoutError(
-                            f"Timed out waiting for collection lock: {lock_path}"
-                        )
-                    time.sleep(0.05)
-
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-
-    def build_job_payload(
-        self,
-        job_id: str,
-        exit_code: int,
-        event: str,
-        collection_name: Optional[str] = None,
-        tail_lines: Optional[int] = None,
-    ) -> Tuple[Dict[str, Any], List[str]]:
-        """Build canonical payload for a job lifecycle event."""
-        context, warnings = self._resolve_job_context(
-            job_id=job_id,
-            event=event,
-            collection_name=collection_name,
-            tail_lines=tail_lines,
-        )
-
-        payload = {
-            "schema_version": SCHEMA_VERSION,
-            "event": event,
-            "generated_at": _now_iso(),
-            "context_source": context["context_source"],
-            "job": context["job"],
-            "collection": context["collection"],
-            "host": {
-                "hostname": socket.gethostname(),
-            },
-            "meta": {
-                "route_name": None,
-                "route_type": None,
-            },
-            "ai_status": "disabled",
-            "ai_summary": None,
-        }
-        payload["job"]["exit_code"] = int(exit_code)
-        return payload, warnings
 
     def build_collection_final_payload(
         self,
@@ -1499,251 +910,240 @@ class NotificationService:
         event: str,
         trigger_job_id: str,
         report: Dict[str, Any],
-        ai_status: str,
-        ai_summary: Optional[str],
     ) -> Dict[str, Any]:
         """Build canonical payload for collection-final events."""
-        payload = {
-            "schema_version": SCHEMA_VERSION,
-            "event": event,
-            "generated_at": _now_iso(),
-            "context_source": "collection_match",
-            "job": {
-                "job_id": trigger_job_id,
-                "job_name": os.environ.get("SLURM_JOB_NAME"),
-                "exit_code": None,
-                "state": None,
-                "submitted_at": None,
-                "started_at": None,
-                "completed_at": None,
-                "output_path": None,
-                "output_tail": None,
-            },
-            "collection": {
-                "name": collection.name,
-                "description": collection.description,
-                "parameters": collection.parameters,
-            },
-            "collection_report": report,
-            "trigger_job_id": trigger_job_id,
-            "ai_status": ai_status,
-            "ai_summary": ai_summary,
-            "host": {
-                "hostname": socket.gethostname(),
-            },
-            "meta": {
-                "route_name": None,
-                "route_type": None,
-            },
-        }
-        return payload
-
-    def build_test_payload(self) -> Dict[str, Any]:
-        """Build synthetic payload for notification route testing."""
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "event": EVENT_TEST,
-            "generated_at": _now_iso(),
-            "context_source": "env_only",
-            "job": {
-                "job_id": os.environ.get("SLURM_JOB_ID"),
-                "job_name": os.environ.get("SLURM_JOB_NAME"),
-                "exit_code": None,
-                "state": None,
-                "submitted_at": None,
-                "started_at": None,
-                "completed_at": None,
-                "output_path": None,
-                "output_tail": None,
-            },
-            "collection": None,
-            "host": {
-                "hostname": socket.gethostname(),
-            },
-            "meta": {
-                "route_name": None,
-                "route_type": None,
-            },
-        }
-
-    def _route_payload(self, route: NotificationRoute, base_payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Build route-scoped canonical payload with route metadata."""
-        payload = copy.deepcopy(base_payload)
-        payload.setdefault("meta", {})
-        payload["meta"]["route_name"] = route.name
-        payload["meta"]["route_type"] = route.route_type
-        return payload
-
-    def _send_email(
-        self,
-        route: NotificationRoute,
-        payload: Dict[str, Any],
-        subject: Optional[str] = None,
-        body: Optional[str] = None,
-        dry_run: bool = False,
-    ) -> DeliveryResult:
-        """Send text email through SMTP with retries."""
-        if dry_run:
-            return DeliveryResult(
-                route_name=route.name,
-                route_type=route.route_type,
-                success=True,
-                attempts=0,
-                dry_run=True,
-            )
-
-        if not route.smtp_host or not route.email_from or not route.email_to:
-            return DeliveryResult(
-                route_name=route.name,
-                route_type=route.route_type,
-                success=False,
-                attempts=0,
-                error="email route is missing required SMTP fields",
-            )
-
-        attempts = 0
-        for attempts in range(1, route.max_attempts + 1):
-            try:
-                message = EmailMessage()
-                message["Subject"] = (
-                    subject if subject is not None else render_default_email_subject(payload)
-                )
-                message["From"] = route.email_from
-                message["To"] = ", ".join(route.email_to)
-                message.set_content(body if body is not None else render_default_email_body(payload))
-
-                if route.smtp_ssl:
-                    with smtplib.SMTP_SSL(
-                        route.smtp_host,
-                        route.smtp_port,
-                        timeout=route.timeout_seconds,
-                    ) as smtp_conn:
-                        if route.smtp_username and route.smtp_password:
-                            smtp_conn.login(route.smtp_username, route.smtp_password)
-                        smtp_conn.send_message(message)
-                else:
-                    with smtplib.SMTP(
-                        route.smtp_host,
-                        route.smtp_port,
-                        timeout=route.timeout_seconds,
-                    ) as smtp_conn:
-                        smtp_conn.ehlo()
-                        if route.smtp_starttls:
-                            smtp_conn.starttls()
-                            smtp_conn.ehlo()
-                        if route.smtp_username and route.smtp_password:
-                            smtp_conn.login(route.smtp_username, route.smtp_password)
-                        smtp_conn.send_message(message)
-
-                return DeliveryResult(
-                    route_name=route.name,
-                    route_type=route.route_type,
-                    success=True,
-                    attempts=attempts,
-                )
-            except (smtplib.SMTPException, OSError) as exc:
-                if attempts < route.max_attempts:
-                    time.sleep(route.backoff_seconds * (2 ** (attempts - 1)))
-                    continue
-                return DeliveryResult(
-                    route_name=route.name,
-                    route_type=route.route_type,
-                    success=False,
-                    attempts=attempts,
-                    error=str(exc),
-                )
-
-        return DeliveryResult(
-            route_name=route.name,
-            route_type=route.route_type,
-            success=False,
-            attempts=attempts,
-            error="Email delivery failed after retries",
+        return _envelope(
+            event,
+            job={"job_id": trigger_job_id, "job_name": os.environ.get("SLURM_JOB_NAME")},
+            collection=_collection_summary(collection),
+            context_source="collection_match",
+            collection_report=report,
+            trigger_job_id=trigger_job_id,
+            ai_status="disabled",
+            ai_summary=None,
         )
 
-    def _send_json(
+    @staticmethod
+    def compute_collection_final_fingerprint(
+        collection_name: str,
+        event: str,
+        effective_rows: List[Dict[str, Any]],
+    ) -> str:
+        """Compute stable fingerprint for deduplicating collection-final sends."""
+        snapshot = sorted(
+            ({"job_name": row.get("job_name"), "job_id": row.get("job_id"), "state": row.get("state")} for row in effective_rows),
+            key=lambda item: (str(item["job_name"]), str(item["job_id"])),
+        )
+        encoded = json.dumps(
+            {"collection": collection_name, "event": event, "snapshot": snapshot},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def collection_final_skip_reason(collection: Collection, event: str, fingerprint: str) -> Optional[str]:
+        """Why this terminal snapshot must not be sent again (None = send it)."""
+        meta = _mapping(_mapping(collection.notifications).get("collection_final"))
+        if meta.get("last_event") == event and meta.get("last_fingerprint") == fingerprint:
+            return "Skipping notification: collection-final notification for this terminal snapshot was already sent."
+        claim = _mapping(meta.get("claim"))
+        if claim.get("fingerprint") == fingerprint:
+            claimed_at = parse_ts(claim.get("claimed_at"))
+            if claimed_at is not None and (now() - claimed_at).total_seconds() < CLAIM_TTL_SECONDS:
+                return (
+                    "Skipping notification: another trigger "
+                    f"(job {claim.get('trigger_job_id')}) is already sending this collection-final notification."
+                )
+        return None
+
+    @staticmethod
+    def claim_collection_final(collection: Collection, event: str, fingerprint: str, trigger_job_id: str) -> None:
+        """Record that ``trigger_job_id`` is sending this snapshot (call under the lock)."""
+        _final_meta(collection)["claim"] = {
+            "event": event,
+            "fingerprint": fingerprint,
+            "trigger_job_id": trigger_job_id,
+            "claimed_at": now_iso(),
+        }
+        collection._touch()
+
+    @staticmethod
+    def finish_collection_final(
+        collection: Collection,
+        event: str,
+        fingerprint: str,
+        trigger_job_id: str,
+        *,
+        sent: bool,
+    ) -> None:
+        """Release our claim and, when ``sent``, persist the de-duplication marker."""
+        meta = _final_meta(collection)
+        claim = _mapping(meta.get("claim"))
+        if claim.get("fingerprint") == fingerprint and claim.get("trigger_job_id") == trigger_job_id:
+            meta.pop("claim", None)
+        if sent:
+            meta.update(
+                last_event=event,
+                last_fingerprint=fingerprint,
+                sent_at=now_iso(),
+                trigger_job_id=trigger_job_id,
+            )
+        collection._touch()
+
+    # ---------------------------------------------------------------- callbacks
+
+    def _load_callback(self, callback_path: str) -> Callable[[Dict[str, Any]], Any]:
+        """Load a callback from ``module.path:function`` or ``path/to/file.py:function``.
+
+        Module paths are imported with the project root on ``sys.path``; file
+        paths are relative to the project root.
+        """
+        target, _, func_name = str(callback_path).rpartition(":")
+        target, func_name = target.strip(), func_name.strip()
+        if not target or not func_name:
+            raise NotificationConfigError(
+                "Callback must use 'module.path:function_name' or 'path/to/file.py:function_name' format."
+            )
+        if target.endswith(".py"):
+            path = Path(target).expanduser()
+            path = path if path.is_absolute() else self._project_root / path
+            if not path.is_file():
+                raise NotificationConfigError(f"Callback file '{path}' does not exist.")
+            module_name = "_slurmkit_callback_" + hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:12]
+            module = sys.modules.get(module_name)
+            if module is None:
+                spec = importlib.util.spec_from_file_location(module_name, path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sys.modules[module_name] = module
+        else:
+            root = str(self._project_root.resolve())
+            if root not in sys.path:
+                sys.path.append(root)
+            module = importlib.import_module(target)
+
+        callback = getattr(module, func_name, None)
+        if callback is None:
+            raise NotificationConfigError(f"Callback '{func_name}' not found in '{target}'.")
+        if not callable(callback):
+            raise NotificationConfigError(f"Callback '{callback_path}' is not callable.")
+        return callback
+
+    def run_ai_callback(
         self,
-        route: NotificationRoute,
-        payload: Dict[str, Any],
-        dry_run: bool = False,
-    ) -> DeliveryResult:
-        """Send JSON payload to a route with retries."""
-        if dry_run:
+        scope: str,
+        data: Dict[str, Any],
+        collection: Optional[Collection] = None,
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        """Run the optional ``notifications.<scope>.ai`` callback (scope: job / collection_final).
+
+        Returns:
+            (ai_summary_markdown, ai_status, warning_message)
+        """
+        ai_cfg = _mapping(_mapping(self.settings(collection).raw.get(scope)).get("ai"))
+        if not ai_cfg.get("enabled", False):
+            return None, "disabled", None
+        callback_path = str(ai_cfg.get("callback") or "").strip()
+        if not callback_path:
+            return None, "unavailable", "AI callback is enabled but callback path is empty."
+        try:
+            output = self._load_callback(callback_path)(copy.deepcopy(data))
+        except Exception as exc:
+            return None, "unavailable", f"AI callback failed: {exc}"
+        if isinstance(output, dict):
+            summary = "```json\n" + json.dumps(output, indent=2, default=str) + "\n```"
+        else:
+            summary = str(output).strip()
+        if not summary:
+            return None, "unavailable", "AI callback returned empty output."
+        return summary, "available", None
+
+    # ----------------------------------------------------------------- delivery
+
+    @staticmethod
+    def _with_retries(route: NotificationRoute, send_once: Callable[[], Optional[int]]) -> DeliveryResult:
+        """Call ``send_once`` up to ``route.max_attempts`` times with exponential backoff."""
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                status = send_once()
+            except _SendError as exc:
+                if not exc.retryable or attempts >= route.max_attempts:
+                    return DeliveryResult(
+                        route_name=route.name,
+                        route_type=route.route_type,
+                        success=False,
+                        attempts=attempts,
+                        status_code=exc.status,
+                        error=str(exc),
+                    )
+                delay = route.backoff_seconds * (2 ** (attempts - 1))
+                if exc.retry_after is not None:
+                    delay = max(delay, min(exc.retry_after, MAX_RETRY_AFTER_SECONDS))
+                time.sleep(delay)
+                continue
             return DeliveryResult(
                 route_name=route.name,
                 route_type=route.route_type,
                 success=True,
-                attempts=0,
-                dry_run=True,
+                attempts=attempts,
+                status_code=status,
             )
 
+    def _send_json(self, route: NotificationRoute, body: Dict[str, Any]) -> DeliveryResult:
+        """POST JSON to a webhook/chat route."""
         if requests is None:
-            return DeliveryResult(
-                route_name=route.name,
-                route_type=route.route_type,
-                success=False,
-                attempts=0,
-                error="requests dependency is not available",
-            )
+            return DeliveryResult(route.name, route.route_type, False, 0, error="requests dependency is not available")
+        headers = {"Content-Type": "application/json", **route.headers}
 
-        headers = {"Content-Type": "application/json"}
-        headers.update(route.headers)
-
-        attempts = 0
-        for attempts in range(1, route.max_attempts + 1):
+        def send_once() -> int:
             try:
-                response = requests.post(
-                    route.url,
-                    json=payload,
-                    headers=headers,
-                    timeout=route.timeout_seconds,
-                )
+                response = requests.post(route.url, json=body, headers=headers, timeout=route.timeout_seconds)
             except requests.RequestException as exc:
-                if attempts < route.max_attempts:
-                    time.sleep(route.backoff_seconds * (2 ** (attempts - 1)))
-                    continue
-                return DeliveryResult(
-                    route_name=route.name,
-                    route_type=route.route_type,
-                    success=False,
-                    attempts=attempts,
-                    error=str(exc),
-                )
-
+                raise _SendError(str(exc)) from exc
             status = response.status_code
             if 200 <= status < 300:
-                return DeliveryResult(
-                    route_name=route.name,
-                    route_type=route.route_type,
-                    success=True,
-                    attempts=attempts,
-                    status_code=status,
-                )
+                return status
+            excerpt = (response.text or "").strip()[:200]
+            raise _SendError(
+                f"HTTP {status}: {excerpt}" if excerpt else f"HTTP {status}",
+                status=status,
+                # 4xx is final except rate limiting (429) and request timeout (408).
+                retryable=status >= 500 or status in (408, 429),
+                retry_after=_retry_after(response),
+            )
 
-            body_excerpt = (response.text or "").strip()[:200]
-            error = f"HTTP {status}"
-            if body_excerpt:
-                error = f"{error}: {body_excerpt}"
+        return self._with_retries(route, send_once)
 
-            if 400 <= status < 500 or attempts >= route.max_attempts:
-                return DeliveryResult(
-                    route_name=route.name,
-                    route_type=route.route_type,
-                    success=False,
-                    attempts=attempts,
-                    status_code=status,
-                    error=error,
-                )
+    def _send_email(self, route: NotificationRoute, subject: str, body: str) -> DeliveryResult:
+        """Send a plain-text email through SMTP."""
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = route.email_from
+        message["To"] = ", ".join(route.email_to)
+        message.set_content(body)
 
-            time.sleep(route.backoff_seconds * (2 ** (attempts - 1)))
+        def send_once() -> None:
+            try:
+                if route.smtp_ssl:
+                    conn = smtplib.SMTP_SSL(route.smtp_host, route.smtp_port, timeout=route.timeout_seconds)
+                else:
+                    conn = smtplib.SMTP(route.smtp_host, route.smtp_port, timeout=route.timeout_seconds)
+                with conn:
+                    if not route.smtp_ssl:
+                        conn.ehlo()
+                        if route.smtp_starttls:
+                            conn.starttls()
+                            conn.ehlo()
+                    if route.smtp_username and route.smtp_password:
+                        conn.login(route.smtp_username, route.smtp_password)
+                    conn.send_message(message)
+            except (smtplib.SMTPException, OSError) as exc:
+                raise _SendError(str(exc)) from exc
 
-        return DeliveryResult(
-            route_name=route.name,
-            route_type=route.route_type,
-            success=False,
-            attempts=attempts,
-            error="Delivery failed after retries",
-        )
+        return self._with_retries(route, send_once)
 
     def dispatch(
         self,
@@ -1751,73 +1151,43 @@ class NotificationService:
         routes: List[NotificationRoute],
         dry_run: bool = False,
     ) -> List[DeliveryResult]:
-        """Dispatch payload to all selected routes."""
+        """Format ``payload`` for each route and deliver it (or only format, on dry run)."""
         results = []
         for route in routes:
-            route_payload = self._route_payload(route, payload)
-            formatter_overrides: Dict[str, str] = {}
-            formatter_warning: Optional[str] = None
-
-            if route.route_type in {"slack", "discord", "email"}:
-                formatter_overrides, formatter_warning = apply_formatter_callback(
+            route_payload = copy.deepcopy(payload)
+            route_payload["meta"] = {
+                **(route_payload.get("meta") or {}),
+                "route_name": route.name,
+                "route_type": route.route_type,
+            }
+            overrides: Dict[str, str] = {}
+            warning: Optional[str] = None
+            if route.route_type != "webhook":
+                overrides, warning = apply_formatter_callback(
                     payload=route_payload,
                     callback_loader=self._load_callback,
                     callback_path=route.formatter_callback,
                 )
 
-            if route.route_type == "webhook":
-                result = self._send_json(route, route_payload, dry_run=dry_run)
-            elif route.route_type == "slack":
-                chat_message = (
-                    formatter_overrides["chat"]
-                    if "chat" in formatter_overrides
-                    else render_default_chat(route_payload)
+            if dry_run:
+                result = DeliveryResult(route.name, route.route_type, True, 0, dry_run=True)
+            elif route.route_type == "webhook":
+                result = self._send_json(route, route_payload)
+            elif route.route_type in CHAT_MESSAGE_LIMITS:
+                limit = CHAT_MESSAGE_LIMITS[route.route_type]
+                text = (
+                    truncate_message(overrides["chat"], limit)
+                    if "chat" in overrides
+                    else fit_chat_message(route_payload, limit)
                 )
-                result = self._send_json(route, {"text": chat_message}, dry_run=dry_run)
-            elif route.route_type == "discord":
-                chat_message = (
-                    formatter_overrides["chat"]
-                    if "chat" in formatter_overrides
-                    else render_default_chat(route_payload)
-                )
-                result = self._send_json(route, {"content": chat_message}, dry_run=dry_run)
-            elif route.route_type == "email":
-                subject = (
-                    formatter_overrides["email_subject"]
-                    if "email_subject" in formatter_overrides
-                    else render_default_email_subject(route_payload)
-                )
-                body = (
-                    formatter_overrides["email_body"]
-                    if "email_body" in formatter_overrides
-                    else render_default_email_body(route_payload)
-                )
+                key = "content" if route.route_type == "discord" else "text"
+                result = self._send_json(route, {key: text})
+            else:
                 result = self._send_email(
                     route,
-                    route_payload,
-                    subject=subject,
-                    body=body,
-                    dry_run=dry_run,
+                    overrides.get("email_subject", render_default_email_subject(route_payload)),
+                    overrides.get("email_body", render_default_email_body(route_payload)),
                 )
-            else:
-                raise NotificationConfigError(f"Unsupported route type '{route.route_type}'.")
-
-            if formatter_warning:
-                result.warning = formatter_warning
+            result.warning = warning
             results.append(result)
         return results
-
-    def evaluate_delivery(self, results: List[DeliveryResult], strict: bool = False) -> int:
-        """
-        Evaluate CLI exit code from per-route delivery results.
-
-        Returns:
-            0 on success according to strictness policy, otherwise 1.
-        """
-        if not results:
-            return 0
-
-        successes = [result for result in results if result.success]
-        if strict:
-            return 0 if len(successes) == len(results) else 1
-        return 0 if successes else 1
