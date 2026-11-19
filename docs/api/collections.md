@@ -1,36 +1,44 @@
-# Collections
+# Tracked Collections
 
-Job collection management for tracking related SLURM jobs.
+`slurmkit.collections` stores what slurmkit knows about each collection: its jobs, every submission attempt and their SLURM states. Each collection is one YAML file under `.slurmkit/collections/` (see [Collections](../collections.md)).
 
-## Overview
+The tracked-state class is `slurmkit.collections.Collection`, exported at the top level as `slurmkit.TrackedCollection` (`slurmkit.Collection` is the [definition class](definitions.md)).
 
-Collections allow you to group related jobs together, track their states, and perform batch operations. Each collection stores:
+## Usage example
 
-- Job metadata (parameters, script paths)
-- Job IDs and submission history
-- Current job states
-- Timestamps
+Read-only access:
 
-`Collection.refresh_states()` derives canonical SLURM state from full `sacct`
-rows and stores per-attempt debug details in `attempt.raw_state`.
+```python
+from slurmkit import CollectionManager
+
+manager = CollectionManager()
+tracked = manager.load("lr-sweep/v1")
+
+print(tracked.get_summary())               # counts by state
+for job in tracked.jobs:
+    latest = tracked.latest_attempt(job)
+    print(job["job_name"], latest.get("job_id"), latest.get("state"))
+```
+
+Changes go through `transaction()`, which holds the per-collection lock, reloads the file, and saves it only if something changed. This keeps concurrent slurmkit processes (a `submit`, a job's notify trap, a `status` refresh) from overwriting each other:
+
+```python
+from slurmkit.collections import refresh_collection
+
+with manager.transaction("lr-sweep/v1") as tracked:
+    result = refresh_collection(tracked)   # sacct errors become result.error instead of raising
+    if not result.ok:
+        print("refresh failed:", result.error)
+```
+
+Filter jobs by state with `get_effective_jobs`:
+
+```python
+failed = tracked.get_effective_jobs(attempt_mode="latest", state="failed")
+print([item["job"]["job_name"] for item in failed])
+```
 
 ## Classes
-
-### Collection
-
-::: slurmkit.collections.Collection
-    options:
-      members:
-        - __init__
-        - add_job
-        - get_job
-        - update_job
-        - add_resubmission
-        - remove_job
-        - filter_jobs
-        - save
-        - load
-        - to_dict
 
 ### CollectionManager
 
@@ -38,38 +46,44 @@ rows and stores per-attempt debug details in `attempt.raw_state`.
     options:
       members:
         - __init__
+        - load
+        - save
+        - transaction
+        - lock
         - create
-        - get
-        - list
+        - get_or_create
         - exists
         - delete
-        - load_all
+        - list_collections
+        - resolve_job_id
         - get_collection_path
 
-## Usage Example
+### Collection (TrackedCollection)
 
-```python
-from slurmkit import Collection, CollectionManager
+::: slurmkit.collections.Collection
+    options:
+      members:
+        - __init__
+        - jobs
+        - primary_attempt
+        - latest_attempt
+        - add_job
+        - get_job
+        - get_job_by_id
+        - update_job
+        - add_resubmission
+        - remove_job
+        - get_effective_jobs
+        - get_summary
+        - analyze_status_by_params
+        - refresh_states
+        - to_dict
+        - from_dict
 
-# Create a collection manager
-manager = CollectionManager()
+## Functions
 
-# Create a new collection
-collection = manager.create("my_experiment", description="Training sweep")
+::: slurmkit.collections.refresh_collection
 
-# Add a job to the collection
-collection.add_job(
-    job_name="lr0.01_bs32",
-    parameters={"learning_rate": 0.01, "batch_size": 32},
-    script_path=".jobs/exp1/job_scripts/lr0.01_bs32.job",
-)
+::: slurmkit.collections.RefreshResult
 
-# Submit and record job ID
-collection.update_job("lr0.01_bs32", job_id="12345", state="PENDING")
-
-# Filter jobs by state
-failed_jobs = collection.filter_jobs(state="FAILED")
-
-# Save collection
-manager.save(collection)
-```
+::: slurmkit.collections.normalize_collection_id

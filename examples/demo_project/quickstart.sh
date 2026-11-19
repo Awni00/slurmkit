@@ -35,6 +35,8 @@ warn() {
 }
 
 DUMMY_COLLECTIONS_READY=0
+PY_COLLECTION_FILE="experiments/hyperparameter_sweep/collection.py"
+PY_COLLECTION="demo/sweep-py"
 DUMMY_COLLECTION_NAME="fixtures/mixed_30"
 DUMMY_FAILED_JOB_ID="990013"
 NOTIFY_FAILED_COLLECTION="notifications/terminal_failed"
@@ -72,10 +74,10 @@ step "1" "Initialize slurmkit configuration"
 if [ -f ".slurmkit/config.yaml" ]; then
     warn "Configuration already exists. Skipping init."
 else
-    echo "This will create .slurmkit/config.yaml"
-    echo "Press Enter to launch 'slurmkit init' (use Enter to accept defaults), or Ctrl+C to cancel"
+    echo "This will create .slurmkit/config.yaml with default settings."
+    echo "Press Enter to run 'slurmkit init --yes', or Ctrl+C to cancel"
     read -p ""
-    slurmkit init
+    slurmkit init --yes
     success "Configuration initialized"
 fi
 
@@ -97,13 +99,13 @@ if [[ "$dummy_choice" =~ ^[Yy]$ ]]; then
         success "Dummy collections created"
         DUMMY_COLLECTIONS_READY=1
         echo ""
-        echo "Previewing collection inspection commands:"
+        echo "Previewing collection inspection commands (--no-refresh: fixture job IDs are not real):"
         run_demo_cmd "status $DUMMY_COLLECTION_NAME" \
-            slurmkit status "$DUMMY_COLLECTION_NAME"
+            slurmkit status "$DUMMY_COLLECTION_NAME" --no-refresh
         run_demo_cmd "collections show $DUMMY_COLLECTION_NAME" \
-            slurmkit collections show "$DUMMY_COLLECTION_NAME"
+            slurmkit collections show "$DUMMY_COLLECTION_NAME" --no-refresh
         run_demo_cmd "collections analyze $DUMMY_COLLECTION_NAME" \
-            slurmkit collections analyze "$DUMMY_COLLECTION_NAME"
+            slurmkit collections analyze "$DUMMY_COLLECTION_NAME" --no-refresh
     else
         warn "Could not create dummy collections; continuing with generated-job workflow."
     fi
@@ -112,17 +114,34 @@ else
 fi
 
 # =============================================================================
-# Step 3: Review Job Specs
+# Step 3: Python Collection (plan)
 # =============================================================================
 
-step "3" "Review job specifications"
+step "3" "Python collection: plan"
+
+echo "The same sweep is defined in Python in $PY_COLLECTION_FILE"
+echo "(collection id: $PY_COLLECTION). 'plan' shows what submit would do; it changes nothing."
+echo ""
+run_demo_cmd "plan $PY_COLLECTION_FILE" slurmkit plan "$PY_COLLECTION_FILE"
+echo ""
+echo "On a SLURM cluster, submit it with:"
+echo "  slurmkit submit $PY_COLLECTION_FILE"
+echo "  slurmkit status $PY_COLLECTION"
+echo "  slurmkit collections export $PY_COLLECTION -o sweep.csv"
+
+# =============================================================================
+# Step 4: Review Job Specs
+# =============================================================================
+
+step "4" "YAML specs: review job specifications"
 
 echo "Available demo experiments:"
-echo "  1. Parameter Sweep - Grid Mode (6 jobs, ~15 sec each)"
+echo "  1. Parameter Sweep - Grid Mode (10 jobs, ~15 sec each)"
 echo "     experiments/hyperparameter_sweep/slurmkit/job_spec.yaml"
 echo "     job_subdir: hyperparameter_sweep"
 echo "     collection id: generated/hyperparameter_sweep"
-echo "     8 combos minus 2 filtered (algo_b + small) = 6 jobs"
+echo "     algorithm x dataset x config grid; a filter drops algo_b + small,"
+echo "     a parse hook adds seeds (1 for small, 2 for large) = 10 jobs"
 echo ""
 echo "  2. Parameter List - List Mode (4 jobs, 10-30 sec each)"
 echo "     experiments/model_comparison/slurmkit/job_spec.yaml"
@@ -158,23 +177,24 @@ esac
 success "Selected: $EXPERIMENT"
 
 # =============================================================================
-# Step 4: Preview Job Generation
+# Step 5: Preview Job Generation
 # =============================================================================
 
-step "4" "Preview job generation (dry run)"
+step "5" "Preview job generation (read-only)"
 
-slurmkit generate "$JOB_SPEC" --into "$COLLECTION" --dry-run
+slurmkit plan "$JOB_SPEC" --into "$COLLECTION"
 
 echo ""
 read -p "Press Enter to continue with actual generation..."
 
 # =============================================================================
-# Step 5: Generate Jobs
+# Step 6: Generate Jobs
 # =============================================================================
 
-step "5" "Generate job scripts"
+step "6" "Generate job scripts"
 
-slurmkit generate "$JOB_SPEC" --into "$COLLECTION"
+# Re-running is safe: jobs already in the collection are skipped.
+slurmkit generate "$JOB_SPEC" --into "$COLLECTION" -y
 
 success "Jobs generated"
 
@@ -184,18 +204,18 @@ echo "Generated files:"
 ls -lh ".jobs/$JOB_SUBDIR/job_scripts/" | head -10
 
 # =============================================================================
-# Step 6: Review Collection
+# Step 7: Review Collection
 # =============================================================================
 
-step "6" "Review collection"
+step "7" "Review collection"
 
-slurmkit collections show "$COLLECTION"
+slurmkit collections show "$COLLECTION" --no-refresh
 
 # =============================================================================
-# Step 7: Submit Jobs (Optional)
+# Step 8: Submit Jobs (Optional)
 # =============================================================================
 
-step "7" "Submit jobs (optional)"
+step "8" "Submit jobs (optional)"
 
 echo "Do you want to submit these jobs to SLURM?"
 echo "  - This will actually submit jobs to the cluster"
@@ -213,7 +233,7 @@ if [[ "$submit_choice" =~ ^[Yy]$ ]]; then
     read -p "Proceed with actual submission? [y/N]: " confirm
 
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
-        slurmkit submit "$COLLECTION" --delay 2
+        slurmkit submit "$COLLECTION" --delay 2 -y
         success "Jobs submitted!"
 
         echo ""
@@ -233,10 +253,10 @@ else
 fi
 
 # =============================================================================
-# Step 8: Notification Demos (Optional)
+# Step 9: Notification Demos (Optional)
 # =============================================================================
 
-step "8" "Notification demos (optional)"
+step "9" "Notification demos (optional)"
 
 echo "This can demo: notify test, notify job, and notify collection-final."
 echo "For live delivery (non-dry-run), ensure route credentials are configured."
@@ -342,7 +362,14 @@ echo ""
 echo "  5. Handle failures:"
 echo "     slurmkit resubmit $COLLECTION --filter failed"
 echo ""
-echo "  6. Demo collection-final notifications:"
+echo "  6. Export params, states and runtimes:"
+echo "     slurmkit collections export $COLLECTION -o results.csv"
+echo ""
+echo "  7. Try the Python-defined version of the sweep:"
+echo "     slurmkit plan $PY_COLLECTION_FILE"
+echo "     slurmkit submit $PY_COLLECTION_FILE"
+echo ""
+echo "  8. Demo collection-final notifications:"
 echo "     ./setup_dummy_jobs.py --include-non-terminal"
 echo "     export PYTHONPATH=\"\$PWD:\$PYTHONPATH\""
 echo "     # non-terminal collection demo"

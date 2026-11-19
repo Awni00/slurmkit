@@ -1,80 +1,57 @@
 # Cross-Cluster Sync
 
-`slurmkit sync` writes derived per-host snapshots under `.slurmkit/sync/` so repositories can share collection status across clusters.
+`slurmkit sync` refreshes collections from SLURM and writes a summary of their job states to `.slurmkit/sync/<hostname>.yaml`. Commit these files to share progress across clusters and with collaborators.
 
-## Purpose
+## What it writes
 
-Collections are the local source of truth. Sync files are exports for cross-host visibility and git transport.
-
-That means:
-
-- collections live in `.slurmkit/collections/`
-- sync snapshots live in `.slurmkit/sync/`
-- sync does not replace or own collection history
-
-## Layout
+Collections in `.slurmkit/collections/` remain the source of truth. A sync file is a read-only export for one host:
 
 ```text
 .slurmkit/sync/
-├── cluster-a.yaml
-├── cluster-b.yaml
+├── login1.cluster-a.yaml
+├── login2.cluster-b.yaml
 └── workstation.yaml
 ```
 
-Each file contains the latest summarized collection state for one host.
+Each file lists, per collection, the state counts and each job's ID and state (with resubmissions), plus when the sync ran. slurmkit itself does not read sync files back; open them, or parse them in your own scripts.
 
-## Basic usage
-
-Write the local host snapshot:
+## Usage
 
 ```bash
-slurmkit sync
+slurmkit sync                       # all collections
+slurmkit sync --collection exp1     # only some (repeatable)
+slurmkit sync --push                # also git commit and push the sync file
 ```
 
-Restrict to one collection:
+`--push` runs `git add` and `git commit` on the sync file only (nothing else you have staged is committed), then `git push`. Use it only where the repository allows pushing from that machine.
+
+To commit by hand instead:
 
 ```bash
-slurmkit sync --collection exp1
-```
-
-Write the snapshot and push it through git:
-
-```bash
-slurmkit sync --push
+git add .slurmkit/sync/
+git commit -m "slurmkit sync"
+git push
 ```
 
 ## Typical workflow
 
-On cluster A:
+On each cluster, after submitting or from a cron job:
 
 ```bash
-slurmkit submit exp1
 slurmkit sync --push
 ```
 
-On cluster B:
+Elsewhere:
 
 ```bash
 git pull
-slurmkit collections show exp1
+cat .slurmkit/sync/*.yaml
 ```
 
-## Git usage
+## Sharing collection files between clusters
 
-If you do not use `--push`, you can commit sync files manually:
+If you also commit `.slurmkit/collections/`, each attempt records the cluster it was submitted on (`slurm.cluster_name`, auto-detected from `$SLURM_CLUSTER_NAME` or `scontrol show config`). A refresh only queries attempts from the current cluster, so one cluster never overwrites another cluster's states with "unknown". Set `slurm.cluster_name` explicitly if detection does not work on your system. See [Configuration](configuration.md).
 
-```bash
-git add .slurmkit/sync/
-git commit -m "Sync slurmkit status"
-git push
-```
+## Conflicts
 
-## Conflict handling
-
-Conflicts are usually limited to one host-owned file:
-
-```text
-.slurmkit/sync/<hostname>.yaml
-```
-
-If that happens, keep the version from the machine that owns the file and re-run `slurmkit sync` there if needed.
+Each sync file is written by one host, so conflicts are limited to `.slurmkit/sync/<hostname>.yaml`. Keep the version from the host that owns the file, and re-run `slurmkit sync` there if needed.

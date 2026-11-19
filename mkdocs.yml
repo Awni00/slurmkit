@@ -1,5 +1,5 @@
 site_name: slurmkit
-site_description: CLI toolkit for managing and generating SLURM jobs
+site_description: Define, submit and track SLURM experiments as collections of jobs
 site_url: https://awni00.github.io/slurmkit/
 repo_url: https://github.com/Awni00/slurmkit
 repo_name: Awni00/slurmkit
@@ -93,6 +93,7 @@ nav:
   - Home: index.md
   - User Guide:
     - Getting Started: getting-started.md
+    - Python Collections: python-collections.md
     - Configuration: configuration.md
     - Job Generation: job-generation.md
     - Collections: collections.md
@@ -101,8 +102,10 @@ nav:
     - CLI Reference: cli-reference.md
   - API Reference:
     - Overview: api/index.md
+    - Defining Collections: api/definitions.md
+    - Tracked Collections: api/collections.md
+    - Export: api/export.md
     - Config: api/config.md
-    - Collections: api/collections.md
     - Job Generation: api/generate.md
     - SLURM Utilities: api/slurm.md
     - Sync: api/sync.md

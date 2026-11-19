@@ -69,12 +69,13 @@ notifications:
       smtp_port: 587
       smtp_username: "${SMTP_USER}"
       smtp_password: "${SMTP_PASSWORD}"
-      smtp_starttls: true
-      smtp_ssl: false
+      # smtp_ssl / smtp_starttls are optional: port 465 implies smtp_ssl,
+      # otherwise STARTTLS is used (smtp_starttls defaults to `not smtp_ssl`).
       events: [job_failed, collection_failed]
 ```
 
 Route-level settings override `notifications.defaults`.
+`output_tail_lines: 0` (and `collection_final.include_failed_output_tail_lines: 0`) turns the log tail off.
 
 Formatter callback precedence:
 1. `notifications.routes[].formatter_callback` (if provided)
@@ -83,15 +84,19 @@ Formatter callback precedence:
 
 Set `formatter_callback: null` (or empty string) on a route to opt out of global callback.
 
-`url`, `headers`, and email fields support `${ENV_VAR}` interpolation. Missing env vars are reported as route configuration errors at runtime.
+`url`, `headers`, and email fields support `${ENV_VAR}` interpolation. Missing env vars are reported as route configuration errors at runtime, but only for routes that are actually used: routes that are disabled, not subscribed to the event, or excluded by `--route` are skipped before validation.
 
 For `type: email`:
 - required fields: `to`, `from`, `smtp_host`
 - `to` supports string, comma-separated string, or list of strings
+- `smtp_ssl: true` (or `smtp_port: 465`) selects implicit TLS; otherwise STARTTLS is on by default
 - `smtp_starttls` and `smtp_ssl` cannot both be `true`
 - `smtp_username` and `smtp_password` must be set together (or both omitted)
 
-Formatter callback contract (`module:function`):
+Callbacks (formatter and AI) are written as `module.path:function` or `path/to/file.py:function`.
+Module paths are imported with the project root on `sys.path` (no `PYTHONPATH` needed); file paths are relative to the project root.
+
+Formatter callback contract:
 - Signature: `def format_notification(payload: Dict[str, Any]) -> Dict[str, Any]`
 - Payload includes `meta.route_name` and `meta.route_type`.
 - Supported return keys:
@@ -130,7 +135,7 @@ notifications:
       callback: "utilities.slurmkit.ai_callbacks:summarize_collection_report"
 ```
 
-See the runnable demo in [examples/demo_project/README.md](/Users/awni/.codex/worktrees/0586/slurmkit/examples/demo_project/README.md).
+See the runnable demo in [examples/demo_project/README.md](../examples/demo_project/README.md).
 
 ## Commands
 
@@ -154,6 +159,10 @@ slurmkit notify job --job-id 12345 --route team_slack --route custom_ops
 slurmkit notify job --job-id 12345 --dry-run
 ```
 
+`--on` accepts `failed` (default) or `always`.
+
+Both `notify job` and `notify collection-final` find the job's collection from `--collection`, else from the `SLURMKIT_COLLECTION` environment variable (used only if that collection tracks the job), else by searching all collections.
+
 ### Send collection-final notification
 
 ```bash
@@ -166,12 +175,12 @@ slurmkit notify collection-final --job-id 12345 --no-refresh --dry-run
 
 `notify collection-final` behavior:
 - refreshes collection state before finality check (unless `--no-refresh`)
+- records the trigger job's outcome from `--trigger-exit-code` (0 -> `COMPLETED`, otherwise `FAILED`) unless SLURM already reports it terminal; the EXIT trap runs before SLURM marks the job finished, so this is what lets the last of several jobs that finish together see all the others as done
 - uses latest-attempt semantics to classify each logical job
 - sends `collection_completed` or `collection_failed` only when collection is terminal
-- can treat collection as terminal when the only active effective row is the trigger job (`--job-id`)
-- when that fallback path is used: `--trigger-exit-code 0` infers completed, non-zero infers failed
-- if fallback is used without `--trigger-exit-code`, trigger state is inferred as `unknown` and a warning is printed
-- deduplicates by terminal-state fingerprint (use `--force` to bypass)
+- without `--trigger-exit-code`, a trigger job that is the only active row is treated as `unknown` and a warning is printed
+- deduplicates by terminal-state fingerprint (use `--force` to bypass): the trigger claims the snapshot under the collection lock, sends without holding the lock, then marks it sent; if every route fails the claim is dropped so a later trigger can retry (a claim left by a crashed process expires after 15 minutes)
+- `--dry-run` never records trigger state, claims or sent markers
 
 ## Job Script Integration
 
@@ -225,7 +234,9 @@ Collection-final payload additionally includes:
 
 Test payload includes deterministic baseline fields and does not run AI callbacks.
 
-For `slack`/`discord`, slurmkit sends a human-readable summary with key metadata.
+For `slack`/`discord`, slurmkit sends a human-readable summary with key metadata (the job log tail is in a code block).
+Messages are kept within each transport's limit (Discord 2000 characters, Slack 40000): the log tail is shortened first, keeping its last lines.
+HTTP 429/408 and 5xx responses are retried (429 honours `Retry-After`, capped at 30 s); other 4xx responses are not.
 Optional formatter callbacks can override message text via `chat`.
 
 For `email`, slurmkit sends plain-text emails through SMTP with built-in subject/body formatting.

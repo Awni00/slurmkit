@@ -1,26 +1,61 @@
 # Job Generation
 
-Template-based SLURM job script generation with parameter sweeps.
+Template-based job script generation for YAML specs. Python collections do not use this module (see [Defining Collections](definitions.md)).
 
 ## Overview
 
-The `JobGenerator` class generates SLURM job scripts from Jinja2 templates combined with parameter specifications. It supports:
+`JobGenerator` renders a Jinja2 template once per parameter set. It supports:
 
-- Grid-based parameter sweeps
-- Explicit parameter lists
-- Dynamic SLURM argument computation via Python functions
-- Custom job naming patterns
+- grid and list parameter specifications, with optional parse/filter hooks
+- dynamic SLURM arguments computed by a Python function
+- job names from a Jinja pattern
+- skipping parameter sets that are already in a tracked collection
+
+## Usage example
+
+The CLI (`slurmkit generate spec.yaml --into NAME`) also records the jobs in the collection and guards against overwriting another collection's scripts. Directly:
+
+```python
+from slurmkit import JobGenerator
+
+generator = JobGenerator.from_spec("experiments/exp1/job_spec.yaml", collection_name="exp1")
+
+for item in generator.plan(output_dir=".jobs/exp1/job_scripts"):   # nothing is written
+    print(item["job_name"], item["parameters"])
+
+jobs = generator.generate(output_dir=".jobs/exp1/job_scripts")     # writes the scripts
+for job in jobs:
+    print(job["script_path"], job["slurm_args"])
+```
+
+`generate(..., collection=tracked, skip_existing=True)` also adds the jobs to a tracked collection and skips parameter sets it already holds; save the collection afterwards (preferably inside `CollectionManager.transaction`).
+
+Building a generator by hand:
+
+```python
+from slurmkit.generate import JobGenerator
+
+generator = JobGenerator(
+    template_path="templates/train.job.j2",
+    parameters={"mode": "grid", "values": {"lr": [0.001, 0.01], "bs": [32, 64]}},
+    slurm_defaults={"partition": "gpu", "time": "04:00:00"},
+    job_name_pattern="lr{{ lr }}_bs{{ bs }}",
+    logs_dir=".jobs/exp1/logs",
+)
+print(generator.render_script({"lr": 0.001, "bs": 32}, "lr0.001_bs32"))
+```
 
 ## Classes
-
-### JobGenerator
 
 ::: slurmkit.generate.JobGenerator
     options:
       members:
         - __init__
         - from_spec
+        - plan
         - generate
+        - generate_one
+        - render_script
 
 ## Functions
 
@@ -31,44 +66,3 @@ The `JobGenerator` class generates SLURM job scripts from Jinja2 templates combi
 ::: slurmkit.generate.load_job_spec
 
 ::: slurmkit.generate.generate_job_name
-
-## Usage Example
-
-```python
-from slurmkit import JobGenerator
-
-# Create generator from a job spec file
-generator = JobGenerator.from_spec("experiments/exp1/job_spec.yaml")
-
-# Generate all job scripts
-jobs = generator.generate()
-
-for job in jobs:
-    print(f"Generated: {job['script_path']}")
-    print(f"  Parameters: {job['params']}")
-    print(f"  Job name: {job['job_name']}")
-```
-
-### Manual Configuration
-
-```python
-from slurmkit.generate import JobGenerator, expand_grid
-
-# Expand parameter grid
-params_list = expand_grid({
-    "learning_rate": [0.001, 0.01, 0.1],
-    "batch_size": [32, 64]
-})
-
-# Create generator manually
-generator = JobGenerator(
-    template_path="templates/train.job.j2",
-    output_dir="jobs/exp1/job_scripts",
-    parameters=params_list,
-    slurm_defaults={"partition": "gpu", "time": "24:00:00"},
-    job_name_pattern="lr{{ learning_rate }}_bs{{ batch_size }}"
-)
-
-# Generate scripts
-jobs = generator.generate()
-```

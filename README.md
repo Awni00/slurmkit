@@ -21,487 +21,172 @@
 
 <!-- # slurmkit -->
 
-A CLI toolkit for managing and generating SLURM jobs.
+**slurmkit** defines, submits and tracks SLURM experiments. A *collection* is a set of runs (a sweep, an ablation, a batch of evaluations): you describe it once, in a Python file or a YAML spec, and slurmkit writes the job scripts, submits them, keeps every attempt's state, and tells you what finished, what failed and why.
 
-
-
-`slurmkit` provides tools for:
-- Auto-discovering and tracking SLURM job status
-- Generating job scripts from templates with parameter sweeps
-- Organizing jobs into trackable collections
-- Cross-cluster job synchronization
-- Cleaning up failed jobs and W&B runs
+- **Define** a sweep in a `collection.py` next to your code, or a YAML spec.
+- **Plan and submit**: re-running is safe, and only runs that are new get submitted.
+- **Track** state from `sacct`/`squeue`, including the real cause of a failure (TIMEOUT, OUT_OF_MEMORY, NODE_FAIL).
+- **Resubmit** by state, with extra parameters (e.g. `resume=true`).
+- **Export** params, states, runtimes and your metrics to CSV/JSON for pandas.
+- **Notify** Slack, Discord, email or a webhook when jobs fail or a collection finishes.
 
 ## Installation
 
-### Install via pip
-
 ```bash
 pip install slurmkit
-```
-
-### Install Latest from GitHub
-
-```bash
+# or the latest from GitHub
 pip install git+https://github.com/Awni00/slurmkit.git
-# include all optional extras (ui + dev + docs)
-pip install "slurmkit[all] @ git+https://github.com/Awni00/slurmkit.git"
 ```
 
-### Clone and Install (Recommended for Development)
+Python 3.10+. Optional: `pip install "slurmkit[wandb]"` for `slurmkit clean wandb`.
 
-```bash
-git clone https://github.com/Awni00/slurmkit.git
-cd slurmkit
-pip install -e ".[all]"
-```
-
-### Dependencies
-
-**Required:**
-- Python 3.8+
-- PyYAML
-- Jinja2
-- pandas
-- tabulate
-- requests
-
-**Optional:**
-- wandb (for W&B cleanup features)
-- rich (enhanced CLI UI; install with `pip install "slurmkit[ui]"`)
-- `all` extra for optional groups (`ui`, `dev`, `docs`)
-
-## Quick Start
-
-### 1. Initialize Project
+## Quick start
 
 ```bash
 cd your-project
-slurmkit init
+slurmkit init --yes                                   # creates .slurmkit/config.yaml
+slurmkit spec-template --python -o experiments/lr-sweep/collection.py
 ```
 
-This creates `.slurmkit/config.yaml` with your settings.
+Edit the collection file:
 
-### 2. Check Job Status
+```python
+# experiments/lr-sweep/collection.py
+from slurmkit import Collection, Run, grid
+
+COLLECTION = Collection(
+    name="lr-sweep/v1",
+    description="Learning rate x batch size, 3 seeds",
+    command=["python", "train.py", "--out", "{results_dir}"],   # params are appended as --flags
+    slurm={"partition": "gpu", "time": "04:00:00", "gres": "gpu:1"},
+    setup=["module load miniconda", "conda activate research"],
+    results="results/{collection}/{run_id}",
+    done_when="final_summary.json",   # runs that wrote this are skipped
+    metrics="metrics.json",           # read by `collections export`
+    runs=[
+        Run(f"lr{lr}_bs{bs}_s{seed}", {"lr": lr, "bs": bs, "seed": seed})
+        for lr, bs, seed in grid([1e-3, 1e-2], [32, 64], range(3))
+    ],
+)
+```
+
+Then:
 
 ```bash
-slurmkit status my_experiment
+slurmkit plan experiments/lr-sweep/collection.py      # what would change (read-only)
+slurmkit submit experiments/lr-sweep/collection.py    # write scripts for new runs, submit them
+slurmkit status lr-sweep/v1                           # progress summary
+slurmkit collections show lr-sweep/v1 --state failed  # per-job table
+slurmkit resubmit lr-sweep/v1 --filter timeout --extra-params resume=true
+slurmkit collections export lr-sweep/v1 -o runs.csv   # params, states, runtimes, metrics
 ```
 
-### 3. Generate Jobs from Template
+Add a value to the grid and run `submit` again: only the new runs are submitted. See [Python Collections](docs/python-collections.md).
 
-Create a template `templates/train.job.j2`:
+### YAML specs
 
-```jinja2
-#!/bin/bash
-#SBATCH --job-name={{ job_name }}
-#SBATCH --partition={{ slurm.partition }}
-#SBATCH --time={{ slurm.time }}
-#SBATCH --output={{ logs_dir }}/{{ job_name }}.%j.out
-
-python train.py --lr {{ learning_rate }} --bs {{ batch_size }}
-```
-
-Create a job spec `experiments/exp1/job_spec.yaml`:
-
-```yaml
-name: exp1
-template: ../../templates/train.job.j2
-job_subdir: exp1
-
-parameters:
-  mode: grid
-  values:
-    learning_rate: [0.001, 0.01, 0.1]
-    batch_size: [32, 64]
-    n_trials: [3]
-  # Optional: derive effective params before filtering/rendering
-  parse: params_logic.py:parse_params
-  # Optional: exclude incompatible combinations
-  filter: params_logic.py:include_params
-
-slurm_args:
-  defaults:
-    partition: gpu
-    time: "24:00:00"
-
-job_name_pattern: "lr{{ learning_rate }}_bs{{ batch_size }}"
-```
-
-With this layout, slurmkit writes scripts to `.jobs/exp1/job_scripts/` and expects logs in `.jobs/exp1/logs/`.
-
-Generate jobs:
+The same sweep as a YAML spec plus a Jinja template still works:
 
 ```bash
+slurmkit spec-template -o experiments/exp1/job_spec.yaml
 slurmkit generate experiments/exp1/job_spec.yaml --into exp1
-```
-
-### 4. Submit Jobs
-
-```bash
-# Preview before actual submission
-slurmkit submit exp1 --dry-run
-
-# Submit to SLURM
 slurmkit submit exp1
 ```
 
-### 5. Monitor and Resubmit
-
-```bash
-# Preview active jobs that would be cancelled
-slurmkit collections cancel exp1 --dry-run
-
-# View collection status
-slurmkit status exp1
-slurmkit collections show exp1
-
-# Rich UI (if installed)
-slurmkit --ui rich collections analyze exp1
-
-# Resubmit jobs by state filter
-slurmkit resubmit exp1 --filter failed
-
-# Resubmit only preempted jobs
-slurmkit resubmit exp1 --filter preempted
-
-# Resubmit a single tracked job by SLURM job ID (collection inferred)
-slurmkit resubmit --job-id 123456 -y
-
-# Override the autogenerated submission group label
-slurmkit resubmit exp1 --filter failed --submission-group retry_after_fix
-```
-
-## Testing and Showcase Workflows
-
-### A) Local Demo (No SLURM Required)
-
-Use the bundled demo project for a deterministic feature showcase:
-
-```bash
-cd examples/demo_project
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ../..
-./setup_dummy_jobs.py --include-non-terminal
-```
-
-Then run:
-
-```bash
-slurmkit collections list
-slurmkit status fixtures/mixed_30
-slurmkit collections show fixtures/mixed_30
-slurmkit collections analyze fixtures/mixed_30
-# Optional richer formatting (requires rich extra):
-slurmkit --ui rich collections analyze fixtures/mixed_30
-slurmkit notify test --dry-run
-slurmkit notify collection-final --collection notifications/terminal_failed --job-id 991002 --no-refresh --dry-run
-```
-
-### B) Real Cluster Workflow
-
-```bash
-slurmkit generate experiments/exp1/job_spec.yaml --into exp1
-slurmkit submit exp1 --dry-run
-slurmkit submit exp1
-slurmkit status exp1
-slurmkit collections refresh exp1
-slurmkit collections cancel exp1 --dry-run
-slurmkit collections show exp1
-slurmkit collections analyze exp1
-slurmkit resubmit exp1 --filter failed --dry-run
-```
-
-### C) Feature Checklist
-
-| Goal | Command | Success signal |
-|------|---------|----------------|
-| Initialize config | `slurmkit init` | `.slurmkit/config.yaml` created |
-| Generate scripts | `slurmkit generate ... --into exp1` | Job scripts written and collection updated |
-| Preview submission | `slurmkit submit exp1 --dry-run` | Candidate jobs listed with no submit |
-| Inspect collection | `slurmkit collections show exp1` | Summary + jobs table rendered |
-| Analyze outcomes | `slurmkit collections analyze exp1` | Parameter tables and risky/stable sections shown |
-| Validate notifications | `slurmkit notify test --dry-run` | Route resolution and payload preview |
+Generating again into the same collection skips parameter combinations that are already there. See [Job Generation](docs/job-generation.md).
 
 ## Commands
 
-| Command | Description |
-|---------|-------------|
-| `slurmkit init` | Initialize project configuration |
-| `slurmkit install-skill` | Install the slurmkit Codex skill via `npx skills` |
-| `slurmkit migrate` | Upgrade local config and collections to the current schema |
-| `slurmkit status <collection>` | Show live status for a collection |
-| `slurmkit generate <spec>` | Generate job scripts from a spec into a collection |
-| `slurmkit submit <collection>` | Submit a collection |
-| `slurmkit resubmit [collection] [--job-id <id>]` | Resubmit jobs by explicit state filter in a collection or one tracked job |
-| `slurmkit notify` | Send job lifecycle notifications |
-| `slurmkit collections` | List, inspect, analyze, refresh, cancel, and delete collections |
-| `slurmkit clean outputs` | Clean failed job outputs |
-| `slurmkit clean wandb` | Clean failed W&B runs |
-| `slurmkit sync` | Sync job states for cross-cluster |
+| Command | What it does |
+|---|---|
+| `slurmkit init [--yes]` | Create `.slurmkit/config.yaml` |
+| `slurmkit spec-template [--python]` | Write a starter YAML spec or `collection.py` |
+| `slurmkit plan <collection.py\|spec>` | Show what generate/submit would change |
+| `slurmkit generate <collection.py\|spec>` | Write job scripts and track them |
+| `slurmkit submit <collection\|collection.py>` | Submit runs that were never submitted |
+| `slurmkit status <collection>` | Progress summary (refreshes from SLURM) |
+| `slurmkit resubmit <collection> --filter STATE` | Resubmit by state: failed, timeout, oom, preempted, ... |
+| `slurmkit collections list\|show\|analyze\|export\|refresh\|cancel\|delete` | Inspect and manage collections |
+| `slurmkit notify job\|collection-final\|test` | Send notifications |
+| `slurmkit sync [--push]` | Share job states across clusters through git |
+| `slurmkit clean outputs\|wandb` | Delete logs/runs of jobs that failed quickly |
 
-Run `slurmkit <command> --help` for detailed usage.
+Every command has `--help`. Commands that take a collection name also accept its `collection.py`. `status`, `show` and `analyze` take `--no-refresh` to skip SLURM, and `--json` for scripts. Run `slurmkit` alone for an interactive command picker.
 
-Install the skill quickly:
+## Concepts
 
-```bash
-slurmkit install-skill --yes
-```
+- **Collection**: a named set of jobs, stored in `.slurmkit/collections/<name>.yaml`. Names can be nested (`lr-sweep/v1`).
+- **Run / job**: one entry of the collection; it maps to one SLURM job script.
+- **Attempt**: each submission of a job. Resubmitting adds an attempt, so the history is kept.
+- **State**: `pending`, `running`, `completed`, `failed`, `unknown` or `not_submitted`, plus the raw SLURM state (e.g. `TIMEOUT`).
+
+Job scripts and logs live under `jobs_dir` (default `.jobs/<collection>/job_scripts` and `.../logs`).
 
 ## Configuration
 
-Configuration is stored in `.slurmkit/config.yaml`:
+`.slurmkit/config.yaml` (created by `slurmkit init`):
 
 ```yaml
 jobs_dir: .jobs/
-
-output_patterns:
-  - "{job_name}.{job_id}.out"
-  - "{job_name}.{job_id}.*.out"
-  - "slurm-{job_id}.out"
-
-slurm_defaults:
+slurm_defaults:          # merged under each collection's slurm args
   partition: gpu
   time: "24:00:00"
-  mem: "32G"
-
+  mem: 16G
+slurm:
+  command_timeout: 60    # seconds before an sbatch/sacct call is abandoned
+  cluster_name: null     # tags attempts per cluster (auto-detected if empty)
+export:
+  metrics_path: null     # e.g. "results/{job_name}/metrics.json" for YAML collections
 ui:
-  mode: plain  # plain | rich | auto
-  columns:
-    collections_show:
-      - job_name
-      - job_id
-      - state
-      - runtime
-      - attempt
-      - submission_group
-      - resubmissions
-      - output_path
-  collections_show:
-    pager: less  # less | none
-
+  mode: auto             # plain | rich | auto
 notifications:
-  defaults:
-    events: [job_failed]
-    timeout_seconds: 5
-    max_attempts: 3
-    backoff_seconds: 0.5
-    output_tail_lines: 40
-  job:
-    ai:
-      enabled: false
-      callback: null
-  collection_final:
-    attempt_mode: latest
-    min_support: 3
-    top_k: 10
-    include_failed_output_tail_lines: 20
-    ai:
-      enabled: false
-      callback: null
   routes:
     - name: team_slack
       type: slack
       url: "${SLACK_WEBHOOK_URL}"
       events: [job_failed, collection_failed]
-    - name: team_email
-      type: email
-      to: ["ops@example.com", "ml@example.com"]
-      from: "${SLURMKIT_EMAIL_FROM}"
-      smtp_host: "${SMTP_HOST}"
-      smtp_port: 587
-      smtp_username: "${SMTP_USER}"
-      smtp_password: "${SMTP_PASSWORD}"
-      smtp_starttls: true
-      smtp_ssl: false
-      events: [job_failed, collection_failed]
 ```
 
-### Environment Variables
+slurmkit finds the project by walking up from the current directory to the nearest `.slurmkit/`. See [Configuration](docs/configuration.md).
 
-| Variable | Description |
-|----------|-------------|
-| `SLURMKIT_CONFIG` | Path to config file |
-| `SLURMKIT_JOBS_DIR` | Jobs directory |
-| `SLURMKIT_WANDB_ENTITY` | W&B entity |
-| `SLURMKIT_DRY_RUN` | Enable dry-run mode |
+## Notifications
+
+Add `notify=True` to a Python collection (or the trap below to a template) to report failures and a final summary:
+
+```bash
+trap 'rc=$?; slurmkit notify job --job-id "$SLURM_JOB_ID" --exit-code "$rc"; slurmkit notify collection-final --job-id "$SLURM_JOB_ID" --trigger-exit-code "$rc"; exit "$rc"' EXIT
+```
+
+See [Notifications](docs/notifications.md).
+
+## Try it without a cluster
+
+`examples/demo_project` has a demo sweep defined both ways and a script that builds fixture collections in every state:
+
+```bash
+cd examples/demo_project
+pip install -e ../..
+./setup_dummy_jobs.py --include-non-terminal
+slurmkit collections list
+slurmkit status fixtures/mixed_30 --no-refresh
+slurmkit collections analyze fixtures/mixed_30 --no-refresh
+slurmkit plan experiments/hyperparameter_sweep/collection.py
+```
 
 ## Documentation
 
-Full documentation is available at [https://awni00.github.io/slurmkit/](https://awni00.github.io/slurmkit/)
-
-- [Getting Started](docs/getting-started.md)
-- [Configuration](docs/configuration.md)
-- [Job Generation](docs/job-generation.md)
-- [Collections](docs/collections.md)
-- [Notifications](docs/notifications.md)
-- [Cross-Cluster Sync](docs/sync.md)
-- [CLI Reference](docs/cli-reference.md)
-
-## Project Structure
-
-```
-your-project/
-├── .slurmkit/
-│   ├── config.yaml          # Project configuration
-│   ├── collections/         # Collection YAML files
-│   ├── sync/                # Cross-cluster sync files
-│   └── backups/             # Migration backups (created on demand)
-├── .jobs/
-│   └── experiment1/
-│       ├── job_scripts/      # Generated job scripts
-│       └── logs/             # Job output files
-└── templates/                # Jinja2 job templates
-```
-
-## Features
-
-Key features at a glance:
-
-**1) Job Creation**
-
-- Generate parameterized job scripts and attach them to a collection: `slurmkit generate job_spec.yaml --into exp1`
-- Preview generation and submission safely: `slurmkit generate ... --dry-run`, `slurmkit submit ... --dry-run`
-- Submit only unsubmitted collection jobs (default): `slurmkit submit exp1 --filter unsubmitted`
-
-**2) Collection Tracking and Analysis**
-
-- Inspect, analyze, and refresh collections: `slurmkit status exp1`, `slurmkit collections show exp1`, `slurmkit collections refresh exp1`
-- Cancel active jobs across tracked attempts: `slurmkit collections cancel exp1 --dry-run`
-- Analyze outcomes by parameter values: `slurmkit collections analyze exp1 --top-k 10`
-- Resubmit filtered jobs with deterministic regeneration by default, including optional selection and parameter callbacks (e.g., checkpoint dir): `slurmkit resubmit exp1 --filter failed --select-file callbacks.py --extra-params-file extra.py`
-
-**3) Notifications and Cross-Cluster Sync**
-
-- Validate routes and send job notifications: `slurmkit notify test`, `slurmkit notify job ...`
-- Send one final collection-level summary when a collection reaches terminal state: `slurmkit notify collection-final ...`
-- Sync collection/job state across clusters via git-backed files: `slurmkit sync --push`
-
-### Job Collections
-
-Track related jobs together:
-
-```bash
-# List collections
-slurmkit collections list
-
-# Show details
-slurmkit status my_exp
-slurmkit collections show my_exp --state failed
-
-# Update states from SLURM
-slurmkit collections refresh my_exp
-
-# Preview which active jobs would be cancelled
-slurmkit collections cancel my_exp --dry-run
-```
-
-### Notifications
-
-Send job lifecycle notifications to Slack, Discord, email, or generic webhooks:
-
-```bash
-# Validate route setup
-slurmkit notify test
-slurmkit notify test --route team_email --dry-run
-
-# Typical end-of-job call from script (default: notify only on failure)
-slurmkit notify job --job-id "$SLURM_JOB_ID" --exit-code "$rc"
-
-# Collection-final summary notification (emits only when collection is terminal)
-slurmkit notify collection-final --job-id "$SLURM_JOB_ID" --trigger-exit-code "$rc"
-```
-
-Collection-specific overrides are supported via a top-level `notifications` block in `job_spec.yaml`:
-- If a collection is linked to a spec with `notifications`, those values override global `.slurmkit/config.yaml` notifications.
-- If no spec-level block exists (or spec loading fails), slurmkit falls back to global config.
-- Dicts deep-merge; lists replace (including `notifications.routes`).
-
-See `docs/notifications.md` and `examples/demo_project/README.md` for full examples.
-
-Recommended trap snippet inside a job script:
-
-```bash
-rc=$?
-slurmkit notify job --job-id "${SLURM_JOB_ID}" --exit-code "${rc}"
-slurmkit notify collection-final --job-id "${SLURM_JOB_ID}" --trigger-exit-code "${rc}"
-exit "${rc}"
-```
-
-### Parameter Sweeps
-
-Generate jobs from parameter grids:
-
-```yaml
-parameters:
-  mode: grid
-  values:
-    learning_rate: [0.001, 0.01, 0.1]
-    batch_size: [32, 64, 128]
-    model: [resnet18, resnet50]
-```
-
-Or explicit lists:
-
-```yaml
-parameters:
-  mode: list
-  values:
-    - {lr: 0.001, bs: 32}
-    - {lr: 0.01, bs: 64}
-```
-
-### Dynamic SLURM Arguments
-
-Use Python functions for complex resource logic:
-
-```python
-# slurm_logic.py
-def get_slurm_args(params, defaults):
-    args = defaults.copy()
-    if params.get('model') == 'resnet50':
-        args['mem'] = '64G'
-        args['gpus'] = 2
-    return args
-```
-
-### Cross-Cluster Sync
-
-Share job status across clusters via git:
-
-```bash
-# On cluster A
-slurmkit sync --push
-
-# On cluster B
-git pull
-slurmkit collections show my_exp
-```
+[awni00.github.io/slurmkit](https://awni00.github.io/slurmkit/): [Getting Started](docs/getting-started.md) · [Python Collections](docs/python-collections.md) · [Job Generation](docs/job-generation.md) · [Collections](docs/collections.md) · [Configuration](docs/configuration.md) · [Notifications](docs/notifications.md) · [Cross-Cluster Sync](docs/sync.md) · [CLI Reference](docs/cli-reference.md)
 
 ## Development
 
-### Setup
-
-We recommend using [uv](https://github.com/astral-sh/uv) to manage the development environment.
-
 ```bash
-# Clone the repository
 git clone https://github.com/Awni00/slurmkit.git
 cd slurmkit
-
-# Create a virtual environment and install dependencies in editable mode
-uv venv
-source .venv/bin/activate
+uv venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
-```
-
-### Running Tests
-
-```bash
 pytest
 ```
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE).

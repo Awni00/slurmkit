@@ -1,76 +1,61 @@
 # SLURM Utilities
 
-Functions for interacting with SLURM schedulers.
+Wrappers around `sbatch`, `sacct`, `scancel` and `scontrol`, plus state classification.
 
 ## Overview
 
-This module provides wrapper functions for common SLURM operations:
+- Every SLURM call has a timeout (`slurm.command_timeout`, default 60 s). A missing binary raises `SlurmUnavailableError`; a timeout or other failure raises `SlurmCommandError`.
+- `get_canonical_sacct_states` resolves one state per job from all of its `sacct` rows (the job, `.batch`, `.extern`, other steps). The real cause wins over `CANCELLED` (`TIMEOUT`, `NODE_FAIL`, `OUT_OF_MEMORY`, `DEADLINE`, `BOOT_FAIL`, `PREEMPTED`), and the rows used are returned as `raw_state`.
+- `classify_state` maps a raw state to `pending`, `running`, `completed`, `failed` or `unknown`.
+- `submit_job` runs `sbatch` from the project root.
 
-- Querying job status via `sacct` and `squeue`
-- Submitting jobs via `sbatch`
-- Finding job output files
-- Parsing SLURM output formats
+## Usage example
+
+```python
+from slurmkit import classify_state, get_canonical_sacct_states, submit_job, resolve_job_output_path
+from slurmkit.slurm import SlurmCommandError
+
+ok, job_id, message = submit_job(".jobs/exp1/job_scripts/lr0.01_bs32.job")
+if not ok:
+    raise SystemExit(message)
+
+try:
+    states = get_canonical_sacct_states([job_id])
+except SlurmCommandError as exc:
+    states = {}
+    print("sacct failed:", exc)
+
+info = states.get(job_id)
+if info:
+    print(info["state"], classify_state(info["state"]), info["start"], info["end"])
+
+print(resolve_job_output_path(".jobs/exp1/job_scripts/lr0.01_bs32.job", job_id))
+```
 
 ## Functions
 
-### Job Status
-
-::: slurmkit.slurm.get_job_status
-
-::: slurmkit.slurm.get_sacct_info
+### Job state
 
 ::: slurmkit.slurm.get_canonical_sacct_states
 
-::: slurmkit.slurm.get_pending_jobs
+::: slurmkit.slurm.classify_state
 
-`get_sacct_info()` preserves the legacy parent-row-only view (`job_id` without
-step rows). `get_canonical_sacct_states()` evaluates full `sacct` rows
-(`job_id`, `.batch`, `.extern`, other steps), returns canonical state, and
-includes row-level `raw_state` diagnostics.
+::: slurmkit.slurm.current_cluster_name
 
-### Job Submission
+### Submission and cancellation
 
 ::: slurmkit.slurm.submit_job
 
-### Job Output
+::: slurmkit.slurm.cancel_job
+
+### Job output
+
+::: slurmkit.slurm.resolve_job_output_path
 
 ::: slurmkit.slurm.find_job_output
 
-::: slurmkit.slurm.get_job_script_path
+### Errors
 
-## Usage Example
+::: slurmkit.slurm.SlurmCommandError
 
-```python
-from slurmkit import (
-    get_job_status,
-    get_sacct_info,
-    get_pending_jobs,
-    submit_job,
-    find_job_output,
-)
-
-# Get status of specific jobs
-statuses = get_job_status(["12345", "12346", "12347"])
-for job_id, status in statuses.items():
-    print(f"Job {job_id}: {status}")
-
-# Get detailed accounting info
-info = get_sacct_info(["12345"])
-print(info)  # DataFrame with job details
-
-# List pending/running jobs
-pending = get_pending_jobs()
-print(f"You have {len(pending)} jobs in the queue")
-
-# Submit a job script
-job_id = submit_job("jobs/exp1/job_scripts/train.sh")
-print(f"Submitted job: {job_id}")
-
-# Find output file for a job
-output_path = find_job_output(
-    job_id="12345",
-    job_name="lr0.01_bs32",
-    search_dirs=["jobs/exp1/logs"]
-)
-print(f"Output file: {output_path}")
-```
+::: slurmkit.slurm.SlurmUnavailableError

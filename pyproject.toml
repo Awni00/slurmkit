@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "slurmkit"
 dynamic = ["version"]
-description = "CLI tools for managing and generating SLURM jobs"
+description = "Define, submit and track SLURM experiments as collections of jobs"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -31,7 +31,6 @@ dependencies = [
     "rich>=13.7",
     "pyyaml>=6.0",
     "jinja2>=3.0",
-    "pandas>=1.3",
     "tabulate>=0.9",
     "requests>=2.31",
 ]
@@ -39,6 +38,9 @@ dependencies = [
 [project.optional-dependencies]
 ui = [
     "rich>=13.7",
+]
+wandb = [
+    "wandb",
 ]
 dev = [
     "dot-tasks",
@@ -52,6 +54,7 @@ docs = [
 ]
 all = [
     "rich>=13.7",
+    "wandb",
     "dot-tasks",
     "pytest>=7.0",
     "pytest-cov>=4.0",

@@ -4,6 +4,8 @@ This demo project is designed for two use cases:
 - run realistic examples on a SLURM cluster
 - run local dummy-data demos without submitting real SLURM jobs
 
+The hyperparameter sweep is defined twice: as a Python collection (`experiments/hyperparameter_sweep/collection.py`, collection `demo/sweep-py`) and as a YAML spec plus template (`experiments/hyperparameter_sweep/slurmkit/`). Both produce the same 10 runs.
+
 ## Project Structure
 
 ```text
@@ -19,8 +21,9 @@ demo_project/
 │       └── formatters.py
 ├── experiments/
 │   ├── hyperparameter_sweep/
-│   │   ├── train.py
-│   │   └── slurmkit/
+│   │   ├── collection.py          # Python definition (demo/sweep-py)
+│   │   ├── train.py               # writes metrics.json and final_summary.json into --out
+│   │   └── slurmkit/              # YAML spec version
 │   │       ├── job_spec.yaml
 │   │       ├── training.job.j2
 │   │       ├── params_logic.py
@@ -34,10 +37,12 @@ demo_project/
 │   ├── config.yaml
 │   ├── collections/
 │   └── sync/
-└── .jobs/
-    ├── hyperparameter_sweep/
-    └── comparisons/
-        └── model_comparison/
+├── .jobs/
+│   ├── demo/sweep-py/
+│   ├── hyperparameter_sweep/
+│   └── comparisons/
+│       └── model_comparison/
+└── results/                       # per-run results of the Python collection
 ```
 
 ## Quick Setup
@@ -52,7 +57,7 @@ pip install -e ../..
 Initialize config if needed:
 
 ```bash
-slurmkit init
+slurmkit init --yes
 ```
 
 Run the guided quickstart (includes optional notification demos and lets you choose dry-run vs live delivery):
@@ -61,6 +66,30 @@ Run the guided quickstart (includes optional notification demos and lets you cho
 chmod +x quickstart.sh
 ./quickstart.sh
 ```
+
+## Python Collection
+
+`experiments/hyperparameter_sweep/collection.py` defines the sweep with `Collection`, `Run` and `grid`: the same grid, filter and per-run memory as the YAML spec, in one file. Each run calls `train.py --out results/demo/sweep-py/<run_id>`; `train.py` writes `metrics.json` (read by `collections export`) and `final_summary.json` (the `done_when` marker).
+
+Without a cluster:
+
+```bash
+slurmkit plan experiments/hyperparameter_sweep/collection.py          # read-only
+slurmkit generate experiments/hyperparameter_sweep/collection.py -y   # write scripts to .jobs/demo/sweep-py/
+slurmkit submit experiments/hyperparameter_sweep/collection.py --dry-run
+```
+
+On a SLURM cluster:
+
+```bash
+slurmkit submit experiments/hyperparameter_sweep/collection.py
+slurmkit status demo/sweep-py
+slurmkit collections show demo/sweep-py --state failed
+slurmkit resubmit demo/sweep-py --filter failed --dry-run
+slurmkit collections export demo/sweep-py -o sweep.csv
+```
+
+Two combinations fail on purpose (`algo_b` + `optimized`, `algo_a` + `large`), so there are failures to inspect. Add a value to one of the lists in `collection.py` and run `plan` again: only the new runs show up as new.
 
 ## Webhook Setup (Brief)
 
@@ -137,7 +166,14 @@ Create deterministic dummy collections/logs:
 
 ```bash
 ./setup_dummy_jobs.py --include-non-terminal
+slurmkit collections list
+slurmkit status fixtures/mixed_30 --no-refresh
+slurmkit collections show fixtures/mixed_30 --state failed --no-refresh
+slurmkit collections analyze fixtures/mixed_30 --no-refresh
+slurmkit collections export fixtures/mixed_30 -o fixtures.csv
 ```
+
+The fixture job IDs are not real, so use `--no-refresh` (on a machine without SLURM the commands also work without it, after one warning).
 
 ## Collection-Specific Notification Overrides (`spec.yaml`)
 
@@ -205,27 +241,33 @@ export PYTHONPATH="$PWD:$PYTHONPATH"
 Create generated job-script projects (still no real submission):
 
 ```bash
-slurmkit generate experiments/hyperparameter_sweep/slurmkit/job_spec.yaml --into generated/hyperparameter_sweep
-slurmkit generate experiments/model_comparison/slurmkit/job_spec.yaml --into generated/model_comparison
+slurmkit plan experiments/hyperparameter_sweep/slurmkit/job_spec.yaml --into generated/hyperparameter_sweep
+slurmkit generate experiments/hyperparameter_sweep/slurmkit/job_spec.yaml --into generated/hyperparameter_sweep -y
+slurmkit generate experiments/model_comparison/slurmkit/job_spec.yaml --into generated/model_comparison -y
 ```
+
+Running `generate` again is safe: jobs already in the collection are skipped (`Already in collection (same params, skipped): 10`).
 
 ## Command Coverage Matrix
 
 | Command | Demo status in this project | How to demo quickly |
 |---|---|---|
-| `slurmkit init` | Demoed | `slurmkit init` |
+| `slurmkit init` | Demoed | `slurmkit init --yes` |
+| `slurmkit spec-template` | Demoed | `slurmkit spec-template --python -o /tmp/collection.py` |
+| `slurmkit plan` | Demoed | `slurmkit plan experiments/hyperparameter_sweep/collection.py` |
 | `slurmkit migrate` | Demoed | `slurmkit migrate` |
-| `slurmkit status` | Demoed | `slurmkit status fixtures/mixed_30` |
+| `slurmkit status` | Demoed | `slurmkit status fixtures/mixed_30 --no-refresh` |
 | `slurmkit clean outputs` | Partially demoed | Collection-first; works best when tracked outputs exist |
 | `slurmkit clean wandb` | Not self-contained | Requires W&B setup/projects |
-| `slurmkit generate` | Demoed | Use the two `generate` commands above |
-| `slurmkit submit` | Demoed (`--dry-run` locally) | `slurmkit submit generated/hyperparameter_sweep --dry-run` |
+| `slurmkit generate` | Demoed | Use the `generate` commands above |
+| `slurmkit submit` | Demoed (`--dry-run` locally) | `slurmkit submit experiments/hyperparameter_sweep/collection.py --dry-run` |
 | `slurmkit resubmit` | Demoed (`--dry-run`/fixture collections) | `slurmkit resubmit fixtures/mixed_30 --filter failed --dry-run` |
 | `slurmkit collections list` | Demoed | `slurmkit collections list` |
-| `slurmkit collections show` | Demoed | `slurmkit collections show fixtures/mixed_30` |
-| `slurmkit collections analyze` | Demoed | `slurmkit collections analyze fixtures/mixed_30` |
+| `slurmkit collections show` | Demoed | `slurmkit collections show fixtures/mixed_30 --no-refresh` |
+| `slurmkit collections analyze` | Demoed | `slurmkit collections analyze fixtures/mixed_30 --no-refresh` |
+| `slurmkit collections export` | Demoed | `slurmkit collections export fixtures/mixed_30 -o fixtures.csv` |
 | `slurmkit collections refresh` | Partially demoed | Works best with real SLURM job IDs |
-| `slurmkit collections delete` | Demoed | `slurmkit collections delete generated/hyperparameter_sweep -y` |
+| `slurmkit collections delete` | Demoed | `slurmkit collections delete generated/hyperparameter_sweep -y` (scripts and logs are kept) |
 | `slurmkit notify test` | Demoed | `slurmkit notify test --dry-run` |
 | `slurmkit notify job` | Demoed (dummy context + dry-run) | `slurmkit notify job --collection notifications/terminal_failed --job-id 991002 --exit-code 1 --dry-run` |
 | `slurmkit notify collection-final` | Demoed | examples below |
@@ -354,8 +396,22 @@ notifications:
 
 ## End-to-End Cluster Workflow (Real SLURM)
 
+Python collection:
+
 ```bash
-slurmkit generate experiments/hyperparameter_sweep/slurmkit/job_spec.yaml --into generated/hyperparameter_sweep
+slurmkit plan experiments/hyperparameter_sweep/collection.py
+slurmkit submit experiments/hyperparameter_sweep/collection.py
+slurmkit status demo/sweep-py
+slurmkit resubmit demo/sweep-py --filter failed
+slurmkit collections export demo/sweep-py -o sweep.csv
+```
+
+Add `notify=True` to the `Collection(...)` to get the notification trap below in every script.
+
+YAML spec:
+
+```bash
+slurmkit generate experiments/hyperparameter_sweep/slurmkit/job_spec.yaml --into generated/hyperparameter_sweep -y
 slurmkit submit generated/hyperparameter_sweep --delay 2
 slurmkit status generated/hyperparameter_sweep
 slurmkit collections refresh generated/hyperparameter_sweep

@@ -1,14 +1,31 @@
 # Sync
 
-Cross-cluster job state synchronization.
+Per-host snapshots of job states, shared through git. See [Cross-Cluster Sync](../sync.md).
 
 ## Overview
 
-The `SyncManager` class enables sharing job states across multiple compute clusters via git. This is useful when:
+`SyncManager.sync_all()` refreshes collections from SLURM and writes `.slurmkit/sync/<hostname>.yaml`. `push()` commits that file only and runs `git push`. slurmkit does not read sync files back; `read_sync_file()` and `get_all_sync_data()` are there for your own tooling.
 
-- Running experiments across multiple clusters
-- Sharing job status with collaborators
-- Maintaining a central record of all job states
+## Usage example
+
+```python
+from slurmkit.sync import SyncManager
+
+sync = SyncManager()
+data = sync.sync_all(collection_names=["lr-sweep/v1"])   # None = all collections
+print(sync.get_sync_file_path(), data["total_jobs_updated"])
+sync.push(message="slurmkit sync from cluster-a")
+
+for host, snapshot in sync.get_all_sync_data().items():
+    print(host, snapshot["synced_at"], list(snapshot["collections"]))
+```
+
+From the CLI:
+
+```bash
+slurmkit sync --push
+slurmkit sync --collection lr-sweep/v1
+```
 
 ## Classes
 
@@ -18,44 +35,10 @@ The `SyncManager` class enables sharing job states across multiple compute clust
     options:
       members:
         - __init__
-        - sync_collection
         - sync_all
+        - sync_collection
         - push
-        - write_sync_file
         - get_sync_file_path
-
-## Usage Example
-
-```python
-from slurmkit.sync import SyncManager
-from slurmkit import CollectionManager
-
-# Initialize sync manager
-sync = SyncManager()
-
-# Get a collection
-manager = CollectionManager()
-collection = manager.get("my_experiment")
-
-# Sync collection state to git-tracked file
-sync.sync_collection(collection)
-
-# Push changes to remote
-sync.push(message="Update job states from cluster-a")
-```
-
-### CLI Usage
-
-The sync functionality is typically used via the CLI:
-
-```bash
-# Sync all collections and push
-slurmkit sync --push
-
-# Sync specific collection
-slurmkit sync --collection my_experiment
-
-# On another cluster, pull and view
-git pull
-slurmkit collections show my_experiment
-```
+        - read_sync_file
+        - list_sync_files
+        - get_all_sync_data

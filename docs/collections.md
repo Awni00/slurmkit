@@ -1,167 +1,181 @@
 # Collections
 
-Collections are the canonical unit of work in `slurmkit`. A collection groups related jobs, stores attempt history, and supports inspection, refresh, cancel, cleanup, and retry workflows.
+A collection is a named set of jobs that slurmkit tracks: their parameters, scripts, every submission attempt and its SLURM state. Collections are created by `slurmkit submit collection.py` or `slurmkit generate`, and every inspect, retry and cleanup command works on one.
 
-## Storage location
+## Names and storage
 
-Collections are stored as YAML files under:
-
-```text
-.slurmkit/collections/
-```
-
-Collection IDs are slash-separated safe identifiers. For example, the ID
-`experiment/group/run_20260406` is stored at:
+Each collection is one YAML file under `.slurmkit/collections/`. Names can be nested with `/`:
 
 ```text
-.slurmkit/collections/experiment/group/run_20260406.yaml
+lr-sweep/v1   →   .slurmkit/collections/lr-sweep/v1.yaml
 ```
 
-Each segment must match `[A-Za-z0-9._-]+`. Spaces, backslashes, empty
-segments, `.`/`..`, and absolute paths are rejected.
+Each segment must match `[A-Za-z0-9._-]+`. Spaces, backslashes, empty segments, `.`/`..` and absolute paths are rejected.
 
-## Current schema
+Any command that takes a collection name also accepts the path to its `collection.py`.
 
-Collections use the v2 attempts-based schema. Each job has stable metadata plus an ordered `attempts` list.
+## Jobs, attempts and states
 
-```yaml
-version: 2
-name: experiment/group/run_20260406
-description: "Example sweep"
-created_at: "2026-03-15T10:30:00"
-updated_at: "2026-03-15T14:00:00"
-cluster: cluster-a
+Each job has stable fields (name, parameters, results directory) and an ordered list of **attempts**. The first submission is the `primary` attempt; each `resubmit` (or `submit --filter all`) adds a `resubmission` attempt, so the history is kept.
 
-parameters:
-  source: job_spec.yaml
+Every attempt stores the raw SLURM state (`COMPLETED`, `TIMEOUT`, `OUT_OF_MEMORY`, ...). Commands group raw states into:
 
-generation:
-  spec_path: experiments/exp1/slurmkit/job_spec.yaml
-  job_subdir: sweeps/exp1
-  scripts_dir: /abs/path/to/.jobs/sweeps/exp1/job_scripts
-  logs_dir: /abs/path/to/.jobs/sweeps/exp1/logs
+| State | Raw SLURM states |
+|---|---|
+| `pending` | `PENDING`, `REQUEUED`, `SUSPENDED`, ... |
+| `running` | `RUNNING`, `COMPLETING`, ... |
+| `completed` | `COMPLETED` |
+| `failed` | `FAILED`, `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY`, `NODE_FAIL`, `PREEMPTED`, `DEADLINE`, `BOOT_FAIL` |
+| `unknown` | no usable record |
+| `not_submitted` | the job has no job ID yet |
 
-notifications: {}
+The state is resolved from all `sacct` rows of a job (the job itself, `.batch`, `.extern` and other steps). The real cause wins: a job that SLURM cancels for exceeding its time limit is `TIMEOUT`, not `CANCELLED`; likewise `NODE_FAIL`, `OUT_OF_MEMORY`, `DEADLINE`, `BOOT_FAIL` and `PREEMPTED`. The rows and the rule used are stored in the attempt's `raw_state` field.
 
-jobs:
-  - job_name: lr0.001_bs32
-    parameters:
-      learning_rate: 0.001
-      batch_size: 32
-    attempts:
-      - kind: primary
-        job_id: "123456"
-        state: COMPLETED
-        raw_state:
-          rows:
-            parent:
-              job_id: "123456"
-              state_raw: PREEMPTED
-              state_base: PREEMPTED
-            batch:
-              job_id: "123456.batch"
-              state_raw: COMPLETED
-              state_base: COMPLETED
-            extern: null
-            others: []
-          resolution:
-            canonical_state: COMPLETED
-            rule: batch_completed_exit_zero
-            used_row: batch
-        script_path: /abs/path/to/.jobs/sweeps/exp1/job_scripts/lr0.001_bs32.job
-        output_path: /abs/path/to/.jobs/sweeps/exp1/logs/lr0.001_bs32.123456.out
-        submitted_at: "2026-03-15T10:35:00"
-        completed_at: "2026-03-15T11:12:00"
-        submission_group: null
-        regenerated: false
-        extra_params: {}
+A newly submitted attempt is recorded as `PENDING`. If SLURM no longer has a record of a job but the run wrote its `done_when` file, the job is shown as completed.
 
-  - job_name: lr0.01_bs64
-    parameters:
-      learning_rate: 0.01
-      batch_size: 64
-    attempts:
-      - kind: primary
-        job_id: "123457"
-        state: FAILED
-      - kind: resubmission
-        job_id: "123500"
-        state: RUNNING
-        submission_group: resubmit_20260315_141500
-        regenerated: true
-        extra_params:
-          checkpoint: checkpoints/last.pt
+## Refreshing from SLURM
+
+`status`, `collections show` and `collections analyze` refresh states from `sacct` before printing. Only attempts that are not finished yet are queried. If SLURM cannot be reached (no `sacct`, a timeout, an error), they print one warning and show the saved states:
+
+```text
+Warning: Could not refresh from SLURM: 'sacct' not found. Is SLURM installed and on PATH? Showing states saved 3m ago.
 ```
 
-## Main commands
+Use `--no-refresh` to skip SLURM, e.g. on a laptop. `collections list` and `collections export` use saved states (`export --refresh` refreshes first). `slurmkit collections refresh` updates the saved states explicitly and exits with status 1 if SLURM returned an error.
 
-### List collections
+Each attempt records the cluster it was submitted on (`slurm.cluster_name`). A refresh only queries attempts from the current cluster, so a collection shared between clusters keeps the other cluster's states.
+
+## Commands
+
+### List
 
 ```bash
 slurmkit collections list
+slurmkit collections list --json
 ```
 
-### Show one collection
+### Status and details
 
 ```bash
-slurmkit collections show experiment/group/run_20260406
-slurmkit collections show experiment/group/run_20260406 --state failed
-slurmkit collections show experiment/group/run_20260406 --json
+slurmkit status lr-sweep/v1
+slurmkit collections show lr-sweep/v1
+slurmkit collections show lr-sweep/v1 --state failed
+slurmkit collections show lr-sweep/v1 --json
 ```
+
+`--state` takes `all`, `pending`, `running`, `completed`, `failed`, `unknown` or `not_submitted`. In `--json` output, each job's `effective_raw_state` holds the `sacct` rows behind its state.
 
 ### Analyze outcomes by parameter
 
 ```bash
-slurmkit collections analyze experiment/group/run_20260406
-slurmkit collections analyze experiment/group/run_20260406 --param learning_rate --param batch_size
-slurmkit collections analyze experiment/group/run_20260406 --min-support 5 --top-k 20
-slurmkit collections analyze experiment/group/run_20260406 --json
+slurmkit collections analyze lr-sweep/v1
+slurmkit collections analyze lr-sweep/v1 --param lr --param bs
+slurmkit collections analyze lr-sweep/v1 --min-support 5 --top-k 20 --json
 ```
 
-### Refresh from SLURM
+Shows, for each parameter value, how many jobs completed and failed, and highlights the riskiest and most stable values.
+
+### Export
 
 ```bash
-slurmkit collections refresh experiment/group/run_20260406
+slurmkit collections export lr-sweep/v1 -o runs.csv
+slurmkit collections export lr-sweep/v1 --format json
+slurmkit collections export exp1 --metrics 'results/{job_name}/metrics.json' -o runs.tsv -f tsv
+```
+
+One row per job with `job_name`, `job_id`, `attempt`, `state`, `raw_state`, `runtime_s`, `submitted_at` / `started_at` / `completed_at`, `output_path`, `results_dir`, `tags`, `param.<name>` and `metric.<name>`. Metrics come from the collection's `metrics` file (Python collections), `--metrics`, or config `export.metrics_path`. JSON or YAML metrics files are read; nested keys are joined with dots. `--attempt-mode primary` exports each job's first attempt instead of its latest.
+
+```python
+import pandas as pd
+
+df = pd.read_csv("runs.csv")
+df[df.state == "completed"].groupby("param.lr")["metric.val_acc"].mean()
+```
+
+### Refresh
+
+```bash
+slurmkit collections refresh lr-sweep/v1
 slurmkit collections refresh --all
 ```
 
 ### Cancel active jobs
 
 ```bash
-slurmkit collections cancel experiment/group/run_20260406 --dry-run
-slurmkit collections cancel experiment/group/run_20260406 -y
+slurmkit collections cancel lr-sweep/v1 --dry-run
+slurmkit collections cancel lr-sweep/v1 -y
 ```
+
+`--dry-run` lists the jobs that would be cancelled and writes nothing.
 
 ### Delete a collection
 
 ```bash
-slurmkit collections delete experiment/group/run_20260406 -y
+slurmkit collections delete lr-sweep/v1 -y
 ```
+
+Removes the tracking file only. Job scripts, logs and results are kept.
+
+Without a terminal, `cancel` and `delete` refuse to run unless `-y` is given. Their confirmations default to No.
 
 ## Workflow
 
-Typical collection lifecycle:
-
 ```bash
-slurmkit generate experiments/exp1/slurmkit/job_spec.yaml --into experiment/group/run_20260406
-slurmkit submit experiment/group/run_20260406
-slurmkit status experiment/group/run_20260406
-slurmkit collections show experiment/group/run_20260406
-slurmkit resubmit experiment/group/run_20260406 --filter failed
+slurmkit plan experiments/lr-sweep/collection.py
+slurmkit submit experiments/lr-sweep/collection.py
+slurmkit status lr-sweep/v1
+slurmkit collections show lr-sweep/v1 --state failed
+slurmkit resubmit lr-sweep/v1 --filter failed
+slurmkit collections export lr-sweep/v1 -o runs.csv
 ```
 
-## Status semantics
+## Concurrency
 
-- `slurmkit status <collection>` is the compact live entry point
-- `slurmkit collections show <collection>` is the fuller collection view
-- `slurmkit collections analyze <collection>` summarizes parameter-outcome patterns
-- `attempt.state` is canonical (deterministic) state used for filtering, summaries, and resubmit behavior
-- `attempt.raw_state` stores full `sacct` row diagnostics (`parent`, `.batch`, `.extern`, other rows) and resolution metadata
+Several slurmkit processes can work on the same collection at once (for example `notify` calls from finishing jobs while you run `status`). Every read-modify-write of a collection holds a per-collection lock under `.slurmkit/locks/collections/`, and files are replaced atomically. `submit` and `resubmit` save each job ID as soon as SLURM returns it, so interrupting them keeps the jobs already submitted.
 
-## Migration note
+## File format
 
-Older collection files from `.job-collections/` and the pre-v2 schema are rewritten by:
+Collections use schema version 2. An abbreviated example:
 
-```bash
-slurmkit migrate
+```yaml
+version: 2
+name: lr-sweep/v1
+description: "Learning rate x batch size, 3 seeds"
+created_at: "2026-03-15T10:30:00-05:00"
+updated_at: "2026-03-15T14:00:00-05:00"
+
+generation:
+  spec_path: experiments/lr-sweep/collection.py
+  job_subdir: lr-sweep/v1
+  scripts_dir: /project/.jobs/lr-sweep/v1/job_scripts
+  logs_dir: /project/.jobs/lr-sweep/v1/logs
+
+notifications: {}
+
+jobs:
+  - job_name: lr0.01_bs64_s0
+    parameters: {lr: 0.01, bs: 64, seed: 0}
+    results_dir: results/lr-sweep/v1/lr0.01_bs64_s0
+    done_path: results/lr-sweep/v1/lr0.01_bs64_s0/final_summary.json
+    metrics_path: results/lr-sweep/v1/lr0.01_bs64_s0/metrics.json
+    attempts:
+      - kind: primary
+        job_id: "123457"
+        state: TIMEOUT
+        cluster: cluster-a
+        submitted_at: "2026-03-15T10:35:00-05:00"
+        started_at: "2026-03-15T10:36:12-05:00"
+        completed_at: "2026-03-15T14:36:12-05:00"
+        script_path: /project/.jobs/lr-sweep/v1/job_scripts/lr0.01_bs64_s0.job
+        output_path: /project/.jobs/lr-sweep/v1/logs/lr0.01_bs64_s0.123457.out
+        raw_state:
+          resolution: {canonical_state: TIMEOUT, rule: ..., used_row: parent}
+      - kind: resubmission
+        job_id: "123500"
+        state: RUNNING
+        submission_group: resubmit_20260315_141500
+        regenerated: true
+        extra_params: {resume: "true"}
 ```
+
+Older collection files (`.job-collections/`, schema version 1) are upgraded by `slurmkit migrate`.
