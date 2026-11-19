@@ -4,8 +4,9 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from rich.console import Console
 
-from slurmkit.cli.ui.models import MetricItem
+from slurmkit.cli.ui.models import ProgressSummary, StatusCount
 from slurmkit.cli.ui.context import UIResolutionError, resolve_ui_context
 from slurmkit.cli.ui.plain import PlainBackend
 from slurmkit.cli.ui.rich_backend import RichBackend
@@ -108,9 +109,7 @@ def test_collection_show_report_supports_primary_and_history_columns():
 
     assert "Primary Job ID" in report.jobs_table.headers
     assert "History" in report.jobs_table.headers
-    assert report.summary_title == (
-        "Summary: 1 primary jobs | 2 submitted SLURM jobs (incl. resubmissions)"
-    )
+    assert report.summary.extras == ("+1 resubmission",)
 
 
 def test_collection_show_report_hostname_column_is_opt_in():
@@ -208,7 +207,7 @@ def test_collection_show_report_runtime_column_completed_and_running():
         attempt_mode="latest",
         submission_group=None,
         jobs_table_columns=["job_name", "runtime"],
-        runtime_now=datetime.fromisoformat("2026-02-07T10:01:30+00:00"),
+        runtime_now=datetime.fromisoformat("2026-02-07T10:01:30").astimezone(),
     )
 
     assert report.jobs_table.rows[0][1] == "1m 05s"
@@ -260,7 +259,7 @@ def test_collection_show_report_eta_completion_column_formats_relative_minutes()
         runtime_now=datetime.fromisoformat("2026-02-07T17:00:00+00:00"),
     )
 
-    assert report.jobs_table.rows[0][1].endswith("(in 1h 30m)")
+    assert report.jobs_table.rows[0][1] == "in 1h 30m"
     assert report.jobs_table.rows[1][1] == ""
 
 
@@ -292,11 +291,9 @@ def test_collection_show_report_metadata_includes_collection_estimated_completio
         estimable_active_jobs=1,
         active_jobs=2,
     )
-    metadata = dict(report.metadata)
-    assert "Collection Est. Completion" in metadata
-    value = metadata["Collection Est. Completion"]
-    assert "(in 1h 30m)" in value
-    assert value.endswith("(1/2 estimable active jobs)")
+    value = dict(report.metadata)["ETA"]
+    assert "(in 1h 30m" in value
+    assert value.endswith("1/2 active jobs estimable)")
 
 
 def test_collection_show_report_can_skip_jobs_table():
@@ -367,9 +364,9 @@ def test_collection_show_report_summary_counts_unsubmitted_primaries():
         submission_group=None,
     )
 
-    assert report.summary_title == (
-        "Summary: 2 primary jobs | 3 submitted SLURM jobs (incl. resubmissions)"
-    )
+    assert report.summary.total == 2
+    assert report.summary.extras == ("+2 resubmissions",)
+    assert [(item.state, item.count) for item in report.summary.counts] == [("not_submitted", 1)]
 
 
 def test_collection_show_report_summary_details_break_down_raw_states():
@@ -389,6 +386,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_completed",
                 "primary_job_id": "1",
+                "effective_job_id": "1",
                 "resubmissions_count": 0,
                 "effective_state": "completed",
                 "effective_state_raw": "COMPLETED",
@@ -396,6 +394,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_failed_a",
                 "primary_job_id": "2",
+                "effective_job_id": "2",
                 "resubmissions_count": 0,
                 "effective_state": "failed",
                 "effective_state_raw": "FAILED",
@@ -403,6 +402,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_failed_b",
                 "primary_job_id": "3",
+                "effective_job_id": "3",
                 "resubmissions_count": 0,
                 "effective_state": "failed",
                 "effective_state_raw": "TIMEOUT",
@@ -410,6 +410,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_failed_c",
                 "primary_job_id": "4",
+                "effective_job_id": "4",
                 "resubmissions_count": 0,
                 "effective_state": "failed",
                 "effective_state_raw": "TIMEOUT",
@@ -417,6 +418,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_failed_d",
                 "primary_job_id": "5",
+                "effective_job_id": "5",
                 "resubmissions_count": 0,
                 "effective_state": "failed",
                 "effective_state_raw": "CANCELLED",
@@ -424,6 +426,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_running",
                 "primary_job_id": "6",
+                "effective_job_id": "6",
                 "resubmissions_count": 0,
                 "effective_state": "running",
                 "effective_state_raw": "RUNNING",
@@ -431,6 +434,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_pending",
                 "primary_job_id": "7",
+                "effective_job_id": "7",
                 "resubmissions_count": 0,
                 "effective_state": "pending",
                 "effective_state_raw": "PENDING",
@@ -438,6 +442,7 @@ def test_collection_show_report_summary_details_break_down_raw_states():
             {
                 "job_name": "job_pending_placeholder",
                 "primary_job_id": "8",
+                "effective_job_id": "8",
                 "resubmissions_count": 0,
                 "effective_state": "pending",
                 "effective_state_raw": "N/A",
@@ -456,42 +461,43 @@ def test_collection_show_report_summary_details_break_down_raw_states():
         submission_group=None,
     )
 
-    details = {item.label: item.details for item in report.summary_metrics}
-    assert details["Completed"] == "COMPLETED: 1"
-    assert details["Failed"] == "TIMEOUT: 2, CANCELLED: 1, FAILED: 1"
-    assert details["Running"] == "RUNNING: 1"
-    assert details["Pending"] == "PENDING: 1"
-    assert details["Not Submitted"] is None
-    assert "NODE_FAIL: 0" not in str(details["Failed"])
+    details = {item.state: item.details for item in report.summary.counts}
+    # Breakdowns only appear when they add information beyond the category name.
+    assert details["completed"] is None
+    assert details["failed"] == "TIMEOUT 2, CANCELLED 1, FAILED 1"
+    assert details["running"] is None
+    assert details["pending"] is None
+    assert "unknown" not in details and "not_submitted" not in details
 
 
-def test_plain_backend_metrics_renders_indented_details_line(capsys):
-    """Plain metrics renderer should print details as an indented second line."""
+def test_plain_backend_summary_is_one_compact_line(capsys):
     backend = PlainBackend(enable_color=False)
-    backend.metrics(
-        "Summary",
-        [
-            MetricItem(
-                label="Failed",
-                value="3",
-                percent=30.0,
-                state="failed",
-                details="FAILED: 2, TIMEOUT: 1",
-            )
-        ],
+    backend.summary(
+        ProgressSummary(
+            total=10,
+            counts=[
+                StatusCount("completed", 4),
+                StatusCount("failed", 6, details="FAILED 4, TIMEOUT 2"),
+            ],
+            extras=("+6 resubmissions",),
+        )
+    )
+    output = capsys.readouterr().out
+    assert output == (
+        "[########xxxxxxxxxxxx]  10 jobs   4 completed   6 failed (FAILED 4, TIMEOUT 2)"
+        "   +6 resubmissions\n"
     )
 
-    output = capsys.readouterr().out
-    assert "Summary" in output
-    assert "  Failed: 3 (30.0%)" in output
-    assert "    FAILED: 2, TIMEOUT: 1" in output
 
-
-def test_rich_backend_output_path_cell_renders_short_hyperlink_label():
+def test_rich_backend_output_path_cell_shows_relative_path_as_hyperlink():
     backend = RichBackend()
-    rendered = backend._render_output_link("/tmp/demo_output.out")
-    assert rendered.plain == ".out file"
-    assert any("link file://" in str(span.style) for span in rendered.spans)
+    rendered = backend._render_path(".jobs/exp/logs/job.1.out", "/proj")
+    assert rendered.plain == ".jobs/exp/logs/job.1.out"
+    assert any("link file:///proj/.jobs/exp/logs/job.1.out" in str(span.style) for span in rendered.spans)
+
+    short = backend._render_path(".jobs/exp/logs/job.1.out", "/proj", ".jobs/exp/logs")
+    assert short.plain == "job.1.out"
+    assert any("link file:///proj/.jobs/exp/logs/job.1.out" in str(span.style) for span in short.spans)
 
 
 def test_rich_backend_header_path_value_renders_relative_hyperlink():
@@ -499,3 +505,15 @@ def test_rich_backend_header_path_value_renders_relative_hyperlink():
     rendered = backend._render_kv_value("Spec", "experiments/exp1/slurmkit/job_spec.yaml")
     assert rendered.plain == "experiments/exp1/slurmkit/job_spec.yaml"
     assert any("link file://" in str(span.style) for span in rendered.spans)
+
+
+def test_rich_backend_escapes_markup_in_cells():
+    from slurmkit.cli.ui.models import TableSection
+
+    console = Console(width=120, record=True, color_system=None)
+    RichBackend(console=console).table(
+        TableSection(title="T", headers=["Value", "State"], rows=[["[0.1, 0.2]", "[bold]x[/bold]"]], status_columns=(1,))
+    )
+    text = console.export_text()
+    assert "[0.1, 0.2]" in text
+    assert "[bold]x[/bold]" in text

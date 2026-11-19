@@ -5,15 +5,20 @@ from __future__ import annotations
 import io
 import json
 import shutil
+from pathlib import Path
 from contextlib import redirect_stdout
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
 
 import click
 import typer
 
 from slurmkit.cli.ui import (
+    CollectionAnalyzeReport,
+    CollectionShowReport,
     UIResolutionError,
+    build_collection_analyze_report_from_data,
     build_collection_list_report,
+    build_collection_show_report_from_data,
     create_ui_backend,
     render_collection_list_report,
     render_collection_analyze_report,
@@ -40,6 +45,12 @@ def print_review(review: ReviewPlan) -> None:
 
 def print_json(data: Any) -> None:
     typer.echo(json.dumps(data, indent=2, default=str))
+
+
+def print_warnings(warnings: Sequence[str]) -> None:
+    """Print warnings to stderr so they never mix into --json output."""
+    for warning in warnings:
+        typer.secho(f"Warning: {warning}", err=True, fg="yellow")
 
 
 def _resolve_collection_show_pager_mode(*, config: Any, report: Any, enable_pager: bool) -> str:
@@ -78,12 +89,24 @@ def _render_collection_show_to_text(*, ui_context: Any, report: Any) -> str:
     return buffer.getvalue()
 
 
-def render_collection_show(*, args: Any, config: Any, report: Any, enable_pager: bool = False) -> None:
+def _project_root(config: Any) -> Any:
+    return getattr(config, "project_root", None)
+
+
+def _as_show_report(report: Any, config: Any) -> CollectionShowReport:
+    """Accept a built view model or the workflow's CollectionShowData."""
+    if isinstance(report, CollectionShowReport):
+        return report
+    return build_collection_show_report_from_data(report, project_root=_project_root(config))
+
+
+def render_collection_show(*, ui: Any = None, config: Any, report: Any, enable_pager: bool = False, args: Any = None) -> None:
     try:
-        ui_context = resolve_ui_context(args, config)
+        ui_context = resolve_ui_context(ui if args is None else args, config)
     except UIResolutionError as exc:
         raise RuntimeError(str(exc)) from exc
 
+    report = _as_show_report(report, config)
     pager_mode = _resolve_collection_show_pager_mode(
         config=config,
         report=report,
@@ -100,20 +123,30 @@ def render_collection_show(*, args: Any, config: Any, report: Any, enable_pager:
     render_collection_show_report(report, backend)
 
 
-def render_collection_list(*, args: Any, config: Any, rows: Sequence[dict[str, Any]]) -> None:
+def _empty_collections_hint(config: Any) -> list[str]:
+    root = _project_root(config)
+    if root is not None and not (Path(root) / ".slurmkit").is_dir():
+        return [f"No slurmkit project found in {root}. Run `slurmkit init` to set one up."]
+    return ["Create one with `slurmkit generate <spec.yaml> --into <name>`."]
+
+
+def render_collection_list(*, ui: Any = None, config: Any, rows: Sequence[dict[str, Any]], args: Any = None) -> None:
     try:
-        ui_context = resolve_ui_context(args, config)
+        ui_context = resolve_ui_context(ui if args is None else args, config)
         backend = create_ui_backend(ui_context)
     except UIResolutionError as exc:
         raise RuntimeError(str(exc)) from exc
-    report = build_collection_list_report(rows=rows)
+    hint = [] if rows else _empty_collections_hint(config)
+    report = build_collection_list_report(rows=rows, hint=hint)
     render_collection_list_report(report, backend)
 
 
-def render_collection_analyze(*, args: Any, config: Any, report: Any) -> None:
+def render_collection_analyze(*, ui: Any = None, config: Any, report: Any, args: Any = None) -> None:
     try:
-        ui_context = resolve_ui_context(args, config)
+        ui_context = resolve_ui_context(ui if args is None else args, config)
         backend = create_ui_backend(ui_context)
     except UIResolutionError as exc:
         raise RuntimeError(str(exc)) from exc
+    if not isinstance(report, CollectionAnalyzeReport):
+        report = build_collection_analyze_report_from_data(report)
     render_collection_analyze_report(report, backend)

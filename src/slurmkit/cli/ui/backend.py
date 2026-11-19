@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Protocol, Sequence, Tuple
+from typing import Any, Optional, Protocol, Sequence, Tuple
 
 from slurmkit.cli.ui.context import UI_MODE_PLAIN, UI_MODE_RICH, UIContext
-from slurmkit.cli.ui.models import MetricItem
+from slurmkit.cli.ui.models import ProgressSummary, TableSection
 
 
 class UIBackend(Protocol):
@@ -14,8 +14,8 @@ class UIBackend(Protocol):
     def heading(self, text: str) -> None:
         """Render a top-level heading."""
 
-    def kv_block(self, rows: Sequence[Tuple[str, str]]) -> None:
-        """Render a key-value block."""
+    def kv_block(self, rows: Sequence[Tuple[str, str]], link_root: Optional[str] = None) -> None:
+        """Render a key-value block (path rows are relative to ``link_root``)."""
 
     def section(self, title: str) -> None:
         """Render a section header."""
@@ -26,23 +26,16 @@ class UIBackend(Protocol):
     def divider(self) -> None:
         """Render a section divider."""
 
-    def metrics(self, title: str, metrics: Sequence[MetricItem]) -> None:
-        """Render summary metrics."""
+    def summary(self, summary: ProgressSummary) -> None:
+        """Render a one-line status summary with a progress bar."""
 
-    def table(
-        self,
-        title: str,
-        headers: Sequence[str],
-        rows: Sequence[Sequence[str]],
-        status_columns: Sequence[int] = (),
-        empty_message: str = "  (no rows)",
-    ) -> None:
-        """Render a titled table."""
+    def table(self, table: TableSection) -> None:
+        """Render a (optionally titled) table."""
 
     def notes(self, lines: Sequence[str], title: str = "Notes:") -> None:
         """Render notes list."""
 
-    def style_status(self, value: str) -> str:
+    def style_status(self, value: str) -> Any:
         """Apply status style to a state label."""
 
 

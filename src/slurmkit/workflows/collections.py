@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone, tzinfo, timedelta
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from slurmkit.collections import Collection, CollectionManager, JOB_STATE_PENDING, JOB_STATE_RUNNING
+from slurmkit.collections import (
+    Collection,
+    CollectionManager,
+    JOB_STATE_PENDING,
+    JOB_STATE_RUNNING,
+    RefreshResult,
+    refresh_collection,
+)
 from slurmkit.config import Config
-from slurmkit.slurm import cancel_job, get_active_queue_timing
+from slurmkit.slurm import SlurmCommandError, cancel_job, get_active_queue_timing
+from slurmkit.utils.time import humanize_delta, now as local_now, parse_ts
 
 from .shared import ReviewPlan, format_review
 
@@ -18,24 +27,72 @@ from .shared import ReviewPlan, format_review
 class RenderableReport:
     report: Any
     payload: Optional[Dict[str, Any]]
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class CollectionShowData:
+    """Everything `collections show` / `status` display; the CLI builds the view from it."""
+
+    collection: Collection
+    jobs: List[Dict[str, Any]]
+    summary_jobs: List[Dict[str, Any]]
+    summary: Dict[str, int]
+    attempt_mode: str
+    submission_group: Optional[str]
+    state_filter: str
+    include_jobs_table: bool
+    jobs_table_columns: Optional[List[str]]
+    now: datetime
+    estimated_completion_at: Optional[str]
+    estimated_remaining_seconds: Optional[int]
+    estimable_active_jobs: int
+    active_jobs: int
+    # (label, absolute path) pairs: Spec, Collection File, Scripts Dir, Logs Dir.
+    metadata_links: List[tuple] = field(default_factory=list)
+
+
+@dataclass
+class CollectionAnalyzeData:
+    """Data for `collections analyze`; ``jobs`` use the show vocabulary (incl. not_submitted)."""
+
+    collection_name: str
+    analysis: Dict[str, Any]
+    jobs: List[Dict[str, Any]]
+    attempt_mode: str
+    min_support: int
+    top_k: int
+    selected_params: Optional[List[str]]
+    submission_group: Optional[str]
+
+
+def refresh_warning(collection: Collection, result: RefreshResult) -> Optional[str]:
+    """One-line warning shown when a refresh could not reach SLURM."""
+    if result.ok:
+        return None
+    saved = humanize_delta(collection.updated_at) or "at an unknown time"
+    return f"Could not refresh from SLURM: {result.error} Showing states saved {saved}."
+
+
+@contextmanager
+def _open_collection(manager: CollectionManager, name: str, refresh: bool):
+    """Yield (collection, warnings); with refresh, update states under the collection lock."""
+    warnings: List[str] = []
+    if not refresh:
+        yield manager.load(name), warnings
+        return
+    with manager.transaction(name) as collection:
+        warning = refresh_warning(collection, refresh_collection(collection))
+        if warning:
+            warnings.append(warning)
+        yield collection, warnings
 
 
 def _parse_sort_timestamp(value: Any) -> Optional[float]:
-    if value is None:
+    """Epoch seconds for sorting; naive timestamps are local time. None if unparseable."""
+    parsed = parse_ts(value)
+    if parsed is None:
         return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    else:
-        parsed = parsed.astimezone(timezone.utc)
     try:
         return parsed.timestamp()
     except (OverflowError, OSError, ValueError):
@@ -43,18 +100,21 @@ def _parse_sort_timestamp(value: Any) -> Optional[float]:
 
 
 def _sort_collection_summaries(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    def _sort_key(row: Dict[str, Any]) -> tuple[bool, float, str]:
+    """Active collections first, then most recently updated, then by name."""
+
+    def _is_active(row: Dict[str, Any]) -> bool:
+        return any(int(row.get(key, 0) or 0) > 0 for key in ("running", "pending", "unknown"))
+
+    def _key(row: Dict[str, Any]) -> tuple[bool, bool, float, str]:
         timestamp = _parse_sort_timestamp(row.get("updated_at"))
         return (
+            not _is_active(row),
             timestamp is None,
             -timestamp if timestamp is not None else 0.0,
             str(row.get("name", "")),
         )
 
-    return sorted(
-        rows,
-        key=_sort_key,
-    )
+    return sorted(rows, key=_key)
 
 
 def _row_eta_key(row: Dict[str, Any]) -> tuple[str, int]:
@@ -74,23 +134,12 @@ def _empty_eta_fields() -> Dict[str, Optional[Any]]:
     }
 
 
-def _parse_eta_timestamp(value: Any, *, local_tz: tzinfo) -> Optional[datetime]:
-    if value is None:
+def _parse_eta_timestamp(value: Any, *, local_tz: Any = None) -> Optional[datetime]:
+    """Parse a SLURM/slurmkit timestamp (naive = local time) into local time."""
+    parsed = parse_ts(value)
+    if parsed is None:
         return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text in {"N/A", "UNKNOWN", "Unknown"}:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=local_tz)
-    return parsed.astimezone(local_tz)
+    return parsed.astimezone(local_tz) if local_tz is not None else parsed.astimezone()
 
 
 def list_collection_summaries(
@@ -125,8 +174,6 @@ def show_collection(
     jobs_table_columns: Optional[List[str]] = None,
     compact_payload: bool = False,
 ) -> RenderableReport:
-    from slurmkit.cli.ui import build_collection_show_report
-
     def _resolve_link_path(raw: Any) -> Optional[str]:
         if raw is None:
             return None
@@ -141,24 +188,8 @@ def show_collection(
         except OSError:
             return str(path)
 
-    def _display_link_path(resolved: Optional[str]) -> Optional[str]:
-        if resolved is None:
-            return None
-        text = str(resolved).strip()
-        if not text:
-            return None
-        path = Path(text).expanduser()
-        if not path.is_absolute():
-            return text
-        try:
-            return str(path.relative_to(config.project_root.resolve()))
-        except ValueError:
-            return str(path)
-
-    collection = manager.load(name)
-    if refresh:
-        collection.refresh_states()
-        manager.save(collection)
+    with _open_collection(manager, name, refresh) as (collection, warnings):
+        pass
 
     effective_state = None if state_filter == "all" else state_filter
     all_effective_jobs = collection.get_effective_jobs(
@@ -179,8 +210,7 @@ def show_collection(
     )
     summary_jobs = all_effective_jobs
 
-    now_local = datetime.now().astimezone().replace(microsecond=0)
-    runtime_now = now_local.astimezone(timezone.utc)
+    now_local = local_now()
     eta_by_row: Dict[tuple[str, int], Dict[str, Optional[Any]]] = {
         _row_eta_key(row): _empty_eta_fields()
         for row in summary_jobs
@@ -197,11 +227,12 @@ def show_collection(
         active_rows.append(row)
         active_job_ids.add(str(effective_job_id).strip())
 
-    queue_timing = (
-        get_active_queue_timing(job_ids=sorted(active_job_ids))
-        if active_job_ids
-        else {}
-    )
+    queue_timing: Dict[str, Dict[str, Any]] = {}
+    if active_job_ids:
+        try:
+            queue_timing = get_active_queue_timing(job_ids=sorted(active_job_ids))
+        except SlurmCommandError:
+            queue_timing = {}
     estimable_active_jobs = 0
     aggregate_completion: Optional[datetime] = None
     for row in active_rows:
@@ -285,10 +316,14 @@ def show_collection(
         "logs_dir": _resolve_link_path(generation.get("logs_dir")),
     }
     metadata_links = [
-        ("Spec", _display_link_path(links["spec_path"])),
-        ("Collection File", _display_link_path(links["collection_file"])),
-        ("Scripts Dir", _display_link_path(links["scripts_dir"])),
-        ("Logs Dir", _display_link_path(links["logs_dir"])),
+        (label, links[key])
+        for label, key in (
+            ("Spec", "spec_path"),
+            ("Collection File", "collection_file"),
+            ("Scripts Dir", "scripts_dir"),
+            ("Logs Dir", "logs_dir"),
+        )
+        if links[key]
     ]
 
     payload = None
@@ -356,27 +391,25 @@ def show_collection(
                     )
                 payload["jobs"] = serialized_jobs
 
-    report = build_collection_show_report(
+    # The CLI turns this data into a view (slurmkit.cli.ui.reports); workflows stay UI-free.
+    report = CollectionShowData(
         collection=collection,
         jobs=effective_jobs,
+        summary_jobs=summary_jobs,
         summary=effective_summary,
         attempt_mode=attempt_mode,
         submission_group=submission_group,
-        summary_jobs=summary_jobs,
+        state_filter=state_filter,
         include_jobs_table=include_jobs_table,
         jobs_table_columns=jobs_table_columns,
-        runtime_now=runtime_now,
+        now=now_local,
         estimated_completion_at=estimated_completion_at,
         estimated_remaining_seconds=estimated_remaining_seconds,
         estimable_active_jobs=estimable_active_jobs,
         active_jobs=active_jobs,
-        metadata_links=[
-            (label, str(value))
-            for label, value in metadata_links
-            if value is not None and str(value).strip()
-        ],
+        metadata_links=metadata_links,
     )
-    return RenderableReport(report=report, payload=payload)
+    return RenderableReport(report=report, payload=payload, warnings=warnings)
 
 
 def analyze_collection(
@@ -391,12 +424,8 @@ def analyze_collection(
     submission_group: Optional[str],
     top_k: int,
 ) -> RenderableReport:
-    from slurmkit.cli.ui import build_collection_analyze_report
-
-    collection = manager.load(name)
-    if refresh:
-        collection.refresh_states()
-        manager.save(collection)
+    with _open_collection(manager, name, refresh) as (collection, warnings):
+        pass
     analysis = collection.analyze_status_by_params(
         attempt_mode=attempt_mode,
         submission_group=submission_group,
@@ -405,16 +434,29 @@ def analyze_collection(
         top_k=top_k,
     )
     payload = analysis if json_mode else None
-    report = build_collection_analyze_report(
+    effective_mode = analysis["metadata"]["attempt_mode"]
+    # Same state vocabulary as `show`: unsubmitted jobs are "not_submitted".
+    jobs = [
+        {
+            "state": "not_submitted" if row.get("effective_job_id") is None else row.get("effective_state"),
+            "parameters": row.get("parameters", {}) or {},
+        }
+        for row in collection.get_effective_jobs(
+            attempt_mode=effective_mode,
+            submission_group=submission_group,
+        )
+    ]
+    report = CollectionAnalyzeData(
         collection_name=collection.name,
         analysis=analysis,
-        attempt_mode=analysis["metadata"]["attempt_mode"],
+        jobs=jobs,
+        attempt_mode=effective_mode,
         min_support=min_support,
         top_k=top_k,
         selected_params=params,
         submission_group=submission_group,
     )
-    return RenderableReport(report=report, payload=payload)
+    return RenderableReport(report=report, payload=payload, warnings=warnings)
 
 
 def refresh_collections(
@@ -422,18 +464,24 @@ def refresh_collections(
     manager: CollectionManager,
     name: Optional[str],
     refresh_all: bool,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     names = manager.list_collections() if refresh_all else [str(name)]
     total_updates = 0
     refreshed = 0
+    errors: List[str] = []
     for collection_name in names:
         if not collection_name or not manager.exists(collection_name):
             continue
-        collection = manager.load(collection_name)
-        total_updates += collection.refresh_states()
-        manager.save(collection)
+        with manager.transaction(collection_name) as collection:
+            result = refresh_collection(collection)
+        if not result.ok:
+            errors.append(f"{collection_name}: {result.error}")
+            if result.unavailable:
+                break  # same answer for every other collection
+            continue
+        total_updates += result.updated
         refreshed += 1
-    return {"collections_refreshed": refreshed, "jobs_updated": total_updates}
+    return {"collections_refreshed": refreshed, "jobs_updated": total_updates, "errors": errors}
 
 
 @dataclass
@@ -494,11 +542,11 @@ def execute_cancel_collection(
             errors.append(f"{target['job_id']}: {message}")
 
     if not dry_run and cancelled_ids:
-        for job in plan.collection.jobs:
-            for attempt in job.get("attempts", []):
-                if str(attempt.get("job_id")) in cancelled_ids:
-                    attempt["state"] = "CANCELLED"
-        manager.save(plan.collection)
+        with manager.transaction(plan.collection.name) as collection:
+            for job in collection.jobs:
+                for attempt in job.get("attempts", []):
+                    if str(attempt.get("job_id")) in cancelled_ids:
+                        attempt["state"] = "CANCELLED"
 
     return {"cancelled_ids": cancelled_ids, "errors": errors}
 

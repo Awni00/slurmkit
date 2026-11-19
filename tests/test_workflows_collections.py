@@ -134,8 +134,8 @@ def test_show_collection_collection_eta_unknown_reports_coverage(monkeypatch, tm
         include_jobs_in_payload=False,
     )
 
-    metadata = dict(rendered.report.metadata)
-    assert metadata["Collection Est. Completion"] == "N/A (0/1 estimable active jobs)"
+    assert rendered.report.estimable_active_jobs == 0
+    assert rendered.report.active_jobs == 1
 
 
 def test_show_collection_running_only_collection_estimates_completion(monkeypatch, tmp_path):

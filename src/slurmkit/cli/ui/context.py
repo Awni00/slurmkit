@@ -54,9 +54,10 @@ def _stdout_isatty() -> bool:
     return bool(getattr(sys.stdout, "isatty", lambda: False)())
 
 
-def resolve_ui_context(args: Any, config: Config) -> UIContext:
-    """Resolve CLI UI context from CLI args + config + runtime capabilities."""
-    requested_mode = _normalize_mode(getattr(args, "ui", None), "")
+def resolve_ui_context(requested: Any, config: Config) -> UIContext:
+    """Resolve the UI context from the --ui value (or an object with ``.ui``), config and the terminal."""
+    raw = requested if isinstance(requested, str) or requested is None else getattr(requested, "ui", None)
+    requested_mode = _normalize_mode(raw, "")
     config_get = getattr(config, "get", None)
     configured_raw = config_get("ui.mode", UI_MODE_PLAIN) if callable(config_get) else UI_MODE_PLAIN
     configured_mode = _normalize_mode(configured_raw, UI_MODE_PLAIN)
@@ -70,8 +71,8 @@ def resolve_ui_context(args: Any, config: Config) -> UIContext:
 
     if selected_mode == UI_MODE_RICH and not rich_available:
         raise UIResolutionError(
-            "Rich UI requested but the optional dependency is not installed. "
-            "Install with: pip install slurmkit[ui]"
+            "Rich UI requested but the 'rich' package is not importable. "
+            "Reinstall slurmkit or use --ui plain."
         )
 
     effective_mode = UI_MODE_PLAIN

@@ -2,8 +2,8 @@
 
 from types import SimpleNamespace
 
-from slurmkit.cli.rendering import render_collection_show
-from slurmkit.cli.ui.models import CollectionShowReport, MetricItem, TableSection
+from slurmkit.cli.rendering import render_collection_list, render_collection_show
+from slurmkit.cli.ui.models import CollectionShowReport, ProgressSummary, StatusCount, TableSection
 
 
 class _FakeConfig:
@@ -19,8 +19,7 @@ def _sample_report(row_count: int) -> CollectionShowReport:
     return CollectionShowReport(
         title="Collection: exp1",
         metadata=[("Collection", "exp1")],
-        summary_title="Summary",
-        summary_metrics=[MetricItem(label="Running", value="1", percent=100.0, state="running")],
+        summary=ProgressSummary(total=row_count, counts=[StatusCount("running", row_count)]),
         jobs_table=TableSection(
             title=f"Jobs ({row_count}):",
             headers=["Job Name", "State"],
@@ -132,3 +131,26 @@ def test_render_collection_show_pager_none_skips_echo_pager(monkeypatch):
     )
 
     assert called["count"] == 0
+
+
+def test_render_collection_list_empty_suggests_init_without_project(tmp_path, capsys):
+    render_collection_list(
+        ui="plain",
+        config=SimpleNamespace(project_root=tmp_path, get=lambda key, default=None: default),
+        rows=[],
+    )
+    output = capsys.readouterr().out
+    assert "(no collections)" in output
+    assert "slurmkit init" in output
+
+
+def test_render_collection_list_empty_suggests_generate_in_project(tmp_path, capsys):
+    (tmp_path / ".slurmkit").mkdir()
+    render_collection_list(
+        ui="plain",
+        config=SimpleNamespace(project_root=tmp_path, get=lambda key, default=None: default),
+        rows=[],
+    )
+    output = capsys.readouterr().out
+    assert "slurmkit generate" in output
+    assert "slurmkit init" not in output

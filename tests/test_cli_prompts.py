@@ -1,99 +1,63 @@
-"""Tests for collection prompt ordering helpers."""
+"""Tests for the collection picker options."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from types import SimpleNamespace
-
-import yaml
 
 from slurmkit.cli import prompts
 
 
-def _write_collection(tmp_path, name: str, payload: dict[str, object] | str) -> None:
-    path = tmp_path / f"{name}.yaml"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(payload, str):
-        path.write_text(payload, encoding="utf-8")
-        return
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+def _manager(rows):
+    return SimpleNamespace(list_collections_with_summary=lambda attempt_mode="latest": [dict(row) for row in rows])
 
 
-def test_collection_options_sort_newest_first_and_tie_break_by_name(tmp_path):
-    _write_collection(tmp_path, "gamma", {"updated_at": "2026-03-23T10:00:00"})
-    _write_collection(tmp_path, "beta", {"updated_at": "2026-03-24T10:00:00"})
-    _write_collection(tmp_path, "alpha", {"updated_at": "2026-03-24T10:00:00"})
-    manager = SimpleNamespace(
-        collections_dir=tmp_path,
-        list_collections=lambda: ["gamma", "beta", "alpha"],
+def test_collection_options_sort_newest_first_and_tie_break_by_name():
+    manager = _manager(
+        [
+            {"name": "gamma", "updated_at": "2026-03-23T10:00:00", "total": 2, "completed": 1},
+            {"name": "beta", "updated_at": "2026-03-24T10:00:00", "total": 2, "completed": 2},
+            {"name": "alpha", "updated_at": "2026-03-24T10:00:00", "total": 2, "completed": 0},
+        ]
     )
+    # Naive timestamps are local time: a local "now" two hours later reads "2h ago".
+    now = datetime(2026, 3, 24, 12, 0).astimezone()
 
-    options = prompts._collection_options(
-        manager,
-        now=datetime(2026, 3, 24, 12, 0, tzinfo=timezone.utc),
-    )
+    options = prompts._collection_options(manager, now=now)
 
     assert [value for value, _label in options] == ["alpha", "beta", "gamma"]
-    assert [label for _value, label in options] == [
-        "alpha (2h ago)",
-        "beta (2h ago)",
-        "gamma (1d ago)",
-    ]
+    assert options[0][1] == "alpha  (0/2 completed, updated 2h ago)"
+    assert options[2][1] == "gamma  (1/2 completed, updated 1d ago)"
 
 
-def test_collection_options_place_missing_or_invalid_updated_at_last(tmp_path):
-    _write_collection(tmp_path, "dated_new", {"updated_at": "2026-03-24T12:00:00"})
-    _write_collection(tmp_path, "dated_old", {"updated_at": "2026-03-22T12:00:00"})
-    _write_collection(tmp_path, "missing", {"name": "missing"})
-    _write_collection(tmp_path, "invalid", {"updated_at": "not-a-date"})
-    _write_collection(tmp_path, "corrupt", "name: [\n")
-    manager = SimpleNamespace(
-        collections_dir=tmp_path,
-        list_collections=lambda: ["missing", "dated_old", "corrupt", "dated_new", "invalid"],
+def test_collection_options_naive_timestamps_are_local_time():
+    """Regression: naive timestamps used to be read as UTC (hours off outside UTC)."""
+    recent = (datetime.now() - timedelta(minutes=3)).replace(microsecond=0).isoformat()
+    options = prompts._collection_options(_manager([{"name": "x", "updated_at": recent, "total": 1}]))
+    assert options == [("x", "x  (0/1 completed, updated 3m ago)")]
+
+
+def test_collection_options_active_first_and_unknown_updated_last():
+    manager = _manager(
+        [
+            {"name": "dated_new", "updated_at": "2026-03-24T12:00:00"},
+            {"name": "missing", "updated_at": None},
+            {"name": "active_old", "updated_at": "2026-03-01T12:00:00", "running": 1},
+            {"name": "invalid", "updated_at": "not-a-date"},
+        ]
     )
+    options = prompts._collection_options(manager, now=datetime(2026, 3, 24, 12, 0).astimezone())
 
-    options = prompts._collection_options(
-        manager,
-        now=datetime(2026, 3, 24, 12, 0, tzinfo=timezone.utc),
-    )
-
-    assert [value for value, _label in options] == [
-        "dated_new",
-        "dated_old",
-        "corrupt",
-        "invalid",
-        "missing",
-    ]
-    assert [label for _value, label in options] == [
-        "dated_new (0m ago)",
-        "dated_old (2d ago)",
-        "corrupt (unknown)",
-        "invalid (unknown)",
-        "missing (unknown)",
-    ]
+    assert [value for value, _label in options] == ["active_old", "dated_new", "invalid", "missing"]
+    assert options[-1][1].endswith("updated unknown)")
 
 
-def test_collection_options_clamp_future_timestamps_to_zero_minutes(tmp_path):
-    _write_collection(tmp_path, "future", {"updated_at": "2026-03-24T12:05:00"})
-    manager = SimpleNamespace(
-        collections_dir=tmp_path,
-        list_collections=lambda: ["future"],
-    )
-
-    options = prompts._collection_options(
-        manager,
-        now=datetime(2026, 3, 24, 12, 0, tzinfo=timezone.utc),
-    )
-
-    assert options == [("future", "future (0m ago)")]
-
-
-def test_pick_or_create_collection_keeps_create_sentinel_first(monkeypatch, tmp_path):
-    _write_collection(tmp_path, "older", {"updated_at": "2026-03-21T12:00:00"})
-    _write_collection(tmp_path, "newer", {"updated_at": "2026-03-24T12:00:00"})
-    manager = SimpleNamespace(
-        collections_dir=tmp_path,
-        list_collections=lambda: ["older", "newer"],
+def test_pick_or_create_collection_keeps_create_sentinel_first(monkeypatch):
+    manager = _manager(
+        [
+            {"name": "older", "updated_at": "2026-03-21T12:00:00"},
+            {"name": "newer", "updated_at": "2026-03-24T12:00:00"},
+        ]
     )
     captured: dict[str, list[tuple[str, str]]] = {}
 
@@ -112,72 +76,3 @@ def test_pick_or_create_collection_keeps_create_sentinel_first(monkeypatch, tmp_
     assert selected == "newer"
     assert captured["options"][0][0] == prompts._CREATE_NEW_SENTINEL
     assert [value for value, _label in captured["options"][1:]] == ["newer", "older"]
-
-
-def test_read_updated_at_timestamp_fast_path_skips_full_parse(monkeypatch, tmp_path):
-    _write_collection(tmp_path, "fast", {"updated_at": "2026-03-24T12:00:00"})
-    manager = SimpleNamespace(collections_dir=tmp_path)
-
-    def _unexpected_full_parse(_path):
-        raise AssertionError("full parse should not be called for fast-path metadata")
-
-    monkeypatch.setattr(prompts, "_read_updated_at_timestamp_full", _unexpected_full_parse)
-
-    timestamp = prompts._read_updated_at_timestamp(manager, "fast")
-
-    assert timestamp == prompts._parse_created_at("2026-03-24T12:00:00")
-
-
-def test_read_updated_at_timestamp_falls_back_when_jobs_section_seen(monkeypatch, tmp_path):
-    _write_collection(
-        tmp_path,
-        "reordered",
-        "name: reordered\njobs: []\nupdated_at: 2026-03-24T12:00:00\n",
-    )
-    manager = SimpleNamespace(collections_dir=tmp_path)
-    original = prompts._read_updated_at_timestamp_full
-    seen: list[str] = []
-
-    def _spy_full_parse(path):
-        seen.append(path.name)
-        return original(path)
-
-    monkeypatch.setattr(prompts, "_read_updated_at_timestamp_full", _spy_full_parse)
-
-    timestamp = prompts._read_updated_at_timestamp(manager, "reordered")
-
-    assert seen == ["reordered.yaml"]
-    assert timestamp == prompts._parse_created_at("2026-03-24T12:00:00")
-
-
-def test_read_updated_at_timestamp_falls_back_when_scan_limit_exceeded(monkeypatch, tmp_path):
-    _write_collection(
-        tmp_path,
-        "limited",
-        "name: limited\ndescription: x\nupdated_at: 2026-03-24T12:00:00\n",
-    )
-    manager = SimpleNamespace(collections_dir=tmp_path)
-    original = prompts._read_updated_at_timestamp_full
-    seen: list[str] = []
-
-    def _spy_full_parse(path):
-        seen.append(path.name)
-        return original(path)
-
-    monkeypatch.setattr(prompts, "_HEADER_SCAN_MAX_LINES", 2)
-    monkeypatch.setattr(prompts, "_read_updated_at_timestamp_full", _spy_full_parse)
-
-    timestamp = prompts._read_updated_at_timestamp(manager, "limited")
-
-    assert seen == ["limited.yaml"]
-    assert timestamp == prompts._parse_created_at("2026-03-24T12:00:00")
-
-
-def test_read_updated_at_timestamp_handles_non_utf8_without_crashing(tmp_path):
-    path = tmp_path / "binary.yaml"
-    path.write_bytes(b"\xff\xfe\x00\x81")
-    manager = SimpleNamespace(collections_dir=tmp_path)
-
-    timestamp = prompts._read_updated_at_timestamp(manager, "binary")
-
-    assert timestamp is None
