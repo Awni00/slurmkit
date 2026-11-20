@@ -1,0 +1,321 @@
+# slurmkit 1.0 design
+
+Status: draft 3, revised after a Fable review and three probe runs on Misha (section 12), with the open questions decided (section 14). Supersedes the 0.2 storage model. No backwards compatibility with 0.x.
+
+## 1. Goal
+
+A lightweight, pip-installable tool for researchers to define, submit and track experiments on SLURM clusters:
+
+define a sweep → plan → submit → monitor → diagnose failures → resubmit with fixes → compare results → be notified.
+
+It must stay correct when it runs from several login nodes on a shared network filesystem, while hundreds of jobs finish at once, without a server and without relying on file locks or fine-grained timestamps.
+
+## 2. Principles
+
+1. **SLURM is the source of truth for job state.** slurmkit records only what SLURM cannot hold: run parameters, why each attempt was submitted, which job belongs to which run, results, and its own outcomes.
+2. **State is a set of immutable facts.** Every fact is one file, written once, never edited, never deleted. Current state is derived by reading the facts and asking SLURM.
+3. **One filesystem primitive.** "Create this name if it does not exist" (`link(2)` of a fully written temporary file). It gives both durable publishing and exclusive claims. No `flock`, no shared append-mode files, no ordering by timestamps.
+4. **Every decision that two processes could make differently is an exclusive name.** Attempt numbers, the job an array is bound to, and each notification are claimed by `link`; the first process wins and everyone else reads the winner.
+5. **Fewer, larger submissions.** A sweep is submitted as job arrays (one `sbatch` per group of runs with the same resources).
+6. **Let SLURM coordinate.** The "collection finished" notification is sent by a tiny job that SLURM starts after the collection's jobs have ended (`--dependency=afterany`).
+
+## 3. Core concepts
+
+| Concept | Responsibility | Key fields |
+|---|---|---|
+| **Collection** | The definition, in a Python file in the repo. Importing it has no side effects. | `name`, `command`, `resources`, `setup`, `results`, `done`, `metrics`, `retry`, `max_attempts`, `max_parallel`, `runs` |
+| **Run** | One unit of work with a stable id. | `id`, `params`, `resources` (overrides), `tags` |
+| **Attempt** | One submission of a run, claimed by an `intent` fact. | `run`, `n`, `spec_hash`, `overrides`, `reason`, `git`, `submission` (token, group) |
+| **Submission group** | One array: the attempts submitted by one `sbatch`. | `token`, `g`, manifest (task → attempt), bind (array job id or void) |
+| **Observation** | A state from one source. | `state` (normalized), `raw`, `exit_code`, `start`, `end`, `restart`, `source` |
+| **Store** | The only code that touches state files. | `publish(name, body) -> bool`, `claim(name, body) -> winner body`, `names()`, `read(name)` |
+| **Backend** | Talks to the scheduler. | `submit(script, array, name) -> id`, `query(ids)`, `find(name, since)`, `cancel(ids)`; Slurm, local, fake |
+| **Diagnosis** | Explains a finished attempt. | `cause`: `ok`, `no_result`, `error`, `timeout`, `oom`, `preempted`, `node_fail`, `cancelled`; log tail |
+| **Job runtime** | Imported by the job itself. | `run_id`, `attempt`, `restart`, `resuming`, `results_dir`, `log_metrics()`, `done()` |
+| **Results** | Joins params, latest attempt, state and metrics. | `frame() -> pandas.DataFrame`, CSV |
+| **Notifier** | Sends events to Slack, Discord, a webhook or a shell command. | `job_failed`, `collection_final` |
+
+Not in 1.0: YAML/Jinja job specs, one script file per run, plugins, "primary vs latest" attempt modes, interactive pickers, W&B cleanup, migration from 0.x, pushing to git, cross-cluster merging, archiving, Rich output, an email route (use the `command` route), AI-summary callbacks, `watch`.
+
+## 4. Defining a collection
+
+```python
+# experiments/lr_sweep/collection.py
+from slurmkit import Collection, Run, Resources, grid
+
+COLLECTION = Collection(
+    name="lr-sweep-v1",
+    command=["python", "experiments/lr_sweep/train.py"],   # params appended as flags (rules below)
+    resources=Resources(partition="gpu", time="04:00:00", gpus="h100:1", mem="32G",
+                        extra=["--qos=normal"]),            # extra: passed to sbatch as is
+    setup=["module load miniconda", "conda activate research"],
+    results="results/{collection}/{run}",                   # per-run folder; {attempt} allowed
+    done="final.json",                                      # success file in the results folder
+    metrics="metrics.json",                                 # written by job.log_metrics()
+    retry={"timeout": {"resume": True}, "oom": {"mem": "x1.5"}},
+    max_attempts=5,
+    max_parallel=50,                                        # array throttle (%50)
+    runs=[
+        Run(f"lr{lr:g}-bs{bs}-s{seed}", {"lr": lr, "batch_size": bs, "seed": seed},
+            resources=Resources(mem="64G") if bs >= 256 else None)
+        for lr, bs, seed in grid([1e-3, 1e-2], [64, 256], range(3))
+    ],
+)
+```
+
+- Collection names and run ids: `[A-Za-z0-9._+=-]`, at most 120 characters. Run ids are unique within the collection.
+- **Command rendering.** A list command gets one argument per param, in definition order. `flags=` on the collection picks the style:
+  - `"kebab"` (default): `--batch-size 64` (underscores become dashes), `True` → `--use-amp`, a list → `--layers 2 4`, `False` and `None` → omitted.
+  - `"as_is"`: the same with names unchanged (`--batch_size 64`).
+  - `"hydra"`: `batch_size=64 use_amp=true layers=[2,4]`; `False` → `false`, `None` → `null`.
+  - Escape hatches for anything else (e.g. `--no-use-amp`): a format string (`"python train.py --lr {lr}"`) or a callable `run -> list[str]`.
+- `spec_hash` = hash of the rendered command, merged resources, setup and results path. `plan` compares it with the latest attempt's; any difference is reported as **changed**.
+- Jobs run the working tree as it is when they **start**, not when they were submitted. The intent records the commit and dirty flag at submit time, and `status` warns when the tree changed since. Users who need pinned code point `command` at a snapshot.
+
+### Inside the job
+
+The wrapper exports `SLURMKIT_COLLECTION`, `SLURMKIT_RUN`, `SLURMKIT_ATTEMPT`, `SLURMKIT_RESTART`, `SLURMKIT_RESUMING`, `SLURMKIT_RESULTS_DIR`, so non-Python commands get them too. `slurmkit.job()` reads them:
+
+- `resuming` is true when the attempt's overrides contain `resume`, or when SLURM restarted the same attempt (`SLURM_RESTART_COUNT > 0`, after a requeue or preemption).
+- `job.done(**summary)` and `job.log_metrics(**m)` write their files atomically (temporary file, then rename) and record the attempt number in them.
+
+### The `done` file
+
+`done` names a file in the run's results folder that means "this run succeeded". It is optional.
+
+- **Writing it.** The command calls `slurmkit.job().done(...)`, or writes the file itself.
+- **Counting it.** Before starting the command, the wrapper notes the file's identity (exists, inode, size, modification time). After the command returns, it compares. If the file is new or changed, it publishes `<run>~a<n>~done~r<R>`. A file left by an earlier attempt therefore never counts for a later one, and no clocks are compared.
+- **Success.** With `done` set, an attempt succeeded when SLURM reports COMPLETED and a `done` fact exists for it. COMPLETED without one is a failure with cause `no_result` (it shows as failed and is picked up by `resubmit --state failed`). Without `done`, COMPLETED alone is success.
+- **Skipping.** `plan` and `submit` skip runs whose `done` file exists, even with no slurmkit record (work done by hand, or state lost).
+
+## 5. State on disk
+
+```
+.slurmkit/
+  config.toml                          # account, defaults, notification routes (hand-edited)
+  state/<collection>/                  # immutable facts, not in git
+  scripts/<collection>/<token>.g<g>.sh # rendered array script (absolute paths only)
+  logs/<collection>/<run>/a<n>.log     # one log per attempt; restarts append with a header
+  logs/<collection>/_sbatch/           # SLURM's own --output for each array task (wrapper errors only)
+```
+
+State and logs live in the project checkout by default. `state_dir` and `log_dir` in `config.toml` move them elsewhere, e.g. to project space. A large sweep writes tens of thousands of small files, and YCRC home folders have file-count quotas, so `slurmkit init` offers to set both when the checkout is under `$HOME`, and `doctor` warns about it.
+
+### Fact files
+
+Names use `~` as the separator (it cannot appear in names or ids).
+
+| File | Written by | Exclusive | Meaning |
+|---|---|---|---|
+| `<run>~a<n>~intent` | `submit` | yes: claims attempt `n` | Body: params, overrides, reason, spec hash, git, submission token and group |
+| `sub~<token>~g<g>~manifest` | `submit`, after its claims and before `sbatch` | yes | Task index → `<run>~a<n>`, plus resources and the script path |
+| `sub~<token>~g<g>~bind` | the first of: `submit` after `sbatch`, the job's wrapper at start, recovery | yes | Body: `job <array id>` or `void` |
+| `<run>~a<n>~exit~r<restart>~<status>` | the job wrapper, when the command returned | idempotent | The command's own exit status (`setup` if setup failed) |
+| `<run>~a<n>~done~r<restart>` | the job wrapper, when the `done` file was created or changed during this restart | idempotent | This attempt wrote its success file |
+| `<run>~a<n>~obs~r<restart>~<STATE>` | a reader that sees a final `sacct` row with `End` set and the job gone from `squeue` | idempotent | Keeps the final state after `sacct` forgets it |
+| `notify~<event>~<key>` | the sender | yes | At most one sender per event; body is the outcome (`sent` or the error) |
+
+**Publishing:** write the body to `.tmp~<host>~<pid>~<rand>`, `fsync`, `link` to the final name, unlink the temporary file. `link` fails with `EEXIST` if the name exists, exclusively across nodes (section 12, row 1). The job wrapper does the same in pure bash (`printf > tmp; sync tmp; ln tmp name; rm tmp`), so it works before `setup` and without Python. A crash leaves at worst an ignored `.tmp~*` file.
+
+**Claiming** is publishing where the caller needs the outcome: on `EEXIST` it reads the existing body, which is the winner.
+
+### Deriving state (the fold)
+
+`fold(definition, fact names and bodies, scheduler observations) -> per-run state` is a pure function. For each run:
+
+1. **Attempts** are the run's intents. The next attempt number is `1 + max(n)` over all intents, void or not.
+2. **Binding.** An attempt's group is in its intent. The group's `bind` gives the array id, and the manifest gives the task index, so the job is `<array id>_<task>`.
+   - No manifest, and the intent is older than 10 minutes: the submitter died before `sbatch`. Recovery claims `bind` = `void`.
+   - A manifest but no `bind`, older than 10 minutes: recovery looks the group's job name up with `squeue --name` and then `sacct --name -S <manifest time − 1 day>`. Found → claim `bind` = the job. Both commands succeed and neither finds it → claim `bind` = `void`. Either command fails → do nothing.
+   - The attempt is **void** when its group is bound `void`. It is not counted as latest.
+3. **Latest attempt** = the highest non-void `n`.
+4. **State** of the latest attempt, first that applies:
+   1. `squeue` lists it: pending or running (with the restart count).
+   2. `sacct` has a final row with `End` set: that state. A reader publishes it as an `obs` fact.
+   3. An `obs` fact for the highest restart: that state.
+   4. An `exit` fact for the highest restart: *finishing* (the command returned; SLURM has not recorded the end yet).
+   5. Bound, but no record anywhere: *unknown*.
+   6. Not yet bound and younger than 10 minutes: *submitting*.
+5. **Diagnosis** of a final state: `COMPLETED` with a `done` fact for this attempt (any restart) → `ok`. `COMPLETED` without it, when `done` is configured → `no_result`. `FAILED` → `error`. `TIMEOUT`, `OUT_OF_MEMORY`, `PREEMPTED`, `NODE_FAIL`, `CANCELLED*` → `timeout`, `oom`, `preempted`, `node_fail`, `cancelled`. The job row of `sacct` decides; step rows are ignored (a time limit shows as CANCELLED on the batch step, section 12).
+6. **Requeues** keep the job id and raise the restart count. Facts carry `r<restart>`. A final observation for restart `r` never hides a later restart that `squeue` or `sacct` reports.
+
+If two readers published different `obs` states for one restart (it should not happen, since both require `End` set), the fold uses the `sacct` row when available and otherwise the lexicographically first, and `doctor` reports the conflict.
+
+Ordering uses attempt and restart numbers only. Times are for display and the 10-minute recovery delay.
+
+### Why this is safe
+
+- No file is modified or deleted, so there is nothing to race.
+- Two submitters cannot both create attempt `n` of a run: one `link` wins; the loser drops that run and re-plans.
+- An array is bound to exactly one outcome. If recovery voids a group whose `sbatch` was only slow, the submitter's own `bind` fails; it reads `void` and runs `scancel` on its job. If that `scancel` also fails, the job **fences itself**: the wrapper claims `bind` with its own array id at start, and when the existing bind is `void` or another job, it exits without running the command.
+- Every fact a crashed process published is complete, because the body is written before the link.
+- Readers that see a fact late only show older state. They never decide anything from a listing; every decision is a claim.
+
+### Scale
+
+About 2–4 facts per attempt plus 2 per array. A 10,000-run sweep is about 25,000 small files in one folder; listing 50,000 entries takes 14 ms on a compute node and 0.26 s on a login node with a cold cache (section 12, row 11). `plan` reads intent bodies to compare spec hashes: about 1 ms each.
+
+## 6. Submitting
+
+`submit` is **incremental and idempotent**. It may stop at any point (Ctrl-C, a submission limit, a crash) and running it again continues where it stopped.
+
+1. **Plan:** import the definition, fold state, choose runs: runs with no live or successful attempt, or for `resubmit` the runs matching a filter (`--cause timeout`, `--state failed`, `--changed`, `--runs …`). Runs at `max_attempts` are skipped with a warning.
+2. **Group** the chosen runs by identical resources. Split groups larger than the cluster's `max_array_tasks`.
+3. For each group, one at a time, with one random `token` per `submit` call:
+   1. **Claim** `<run>~a<n>~intent` for each run. Runs whose claim fails are dropped.
+   2. **Publish the manifest** of the runs that remain.
+   3. **Render** the array script: absolute paths only, because SLURM runs a spooled copy.
+   4. `mkdir -p` the log folders, then `sbatch --array=0-K%max_parallel --job-name=<collection>.<token>.g<g> --output=<logs>/_sbatch/%A_%a.out`.
+   5. **Claim `bind`** = the array id. If the claim loses to `void`, run `scancel` on the array and report it. If it loses to the same id (the wrapper got there first), nothing to do.
+   6. If `sbatch` fails with a submission-limit error, stop and print "N runs left; run `slurmkit submit` again later". The group's intents stay unbound and are voided by recovery after 10 minutes, and the next `submit` re-plans those runs.
+4. **Finalizer:** submit one tiny job, `--dependency=afterany:<this call's array ids>`, named `<collection>.final`, that runs `slurmkit notify final`. Earlier finalizers are never cancelled (section 7).
+
+### The job wrapper
+
+The rendered array script **is** the wrapper: SLURM signals only the batch script's own process, not its children (section 12, rows 10 and 13), so the wrapper must be that process. It reads its line of the manifest by `SLURM_ARRAY_TASK_ID`, then:
+
+1. Claims `bind` with its own array id. If the bind is `void` or another job, it prints why and exits 0 without running anything.
+2. Appends to `logs/<collection>/<run>/a<n>.log` (`mkdir -p` first), starting with a header line: run, attempt, restart, node, start time. If the collection sets `done`, it notes the `done` file's identity.
+3. Runs `setup`. On failure, publishes `exit~r<R>~setup` and exits 1.
+4. Runs the command in the background in its own process group (`set -m`) and waits for it. While the command runs:
+   - **TERM** (time limit, `scancel`, requeue, preemption) reaches only the wrapper. It forwards TERM once to the command's process group and keeps waiting, so the command can finish a checkpoint within `KillWait` (30 s on Misha). Without forwarding, the command gets no signal at all and is killed with SIGKILL.
+   - **USR1**: if the collection sets `signal_before_end="10m"`, the script requests `--signal=B:USR1@600` and the wrapper forwards USR1 the same way. This is the hook for checkpoints that take longer than `KillWait`.
+   - The wrapper loops on `wait` until the command is gone, then takes its real exit status.
+   - A command that runs `srun` receives TERM twice on a time limit: once from SLURM through its step and once forwarded. Signal handlers must be idempotent. `slurmkit.job()` provides one (`job.stop_requested`, a flag set by TERM or USR1).
+5. Publishes `exit~r<R>~<status>`, and `done~r<R>` if the `done` file was created or changed. A failed publish is printed but does not change the status. On a non-zero status it sends the `job_failed` notification (section 7).
+6. Exits with the command's status, so `sacct` shows FAILED with the right code. After a time limit or cancel, the job row still reads TIMEOUT or CANCELLED even when the command exited 0.
+
+The wrapper never uses `$?` in an EXIT trap: on Misha it is 0 after `scancel`, a time limit or a requeue (section 12, row 6).
+
+## 7. Notifications
+
+- **Job failed.** The wrapper sends it when the command returns non-zero. To avoid a flood when one bug fails thousands of tasks, the wrapper first claims `notify~job_failed~<token>~slot<k>` for `k` in `0..4`. If all five slots are taken it sends nothing. The final summary reports the total.
+- Kills by SLURM (time limit, OOM, cancel, node failure) are reported in the final summary, which reads `sacct`, not by the dying job.
+- **Collection final.** A finalizer job folds the collection.
+  - If every latest attempt is final, it claims `notify~final~<epoch>`, where `epoch` is a hash of the latest attempts' job ids. The winner sends the summary and the claim body records the outcome. A resubmit changes the epoch, so its own "final" is a new event.
+  - If some latest attempt is still pending or running, it exits, unless no other `<collection>.final` job is pending (`squeue --name`). In that case it submits a new finalizer that depends on the still-active array ids.
+  - If a group is unbound, it treats the group as active: recovery will bind or void it within 10 minutes.
+- **Routes** (in `config.toml`): `slack` and `discord` (webhook URL), `webhook` (JSON POST of the event), and `command`: a shell command that receives the message on stdin and the details in `SLURMKIT_EVENT`, `SLURMKIT_SUBJECT`, `SLURMKIT_COLLECTION` and similar variables. Email (`mail -s "$SLURMKIT_SUBJECT" …`), ntfy, Pushover or a custom summarizer go through `command`. Each route lists the events it receives.
+- **No network on compute nodes.** Misha's compute nodes reach Slack, Discord and PyPI over HTTPS (section 12, row 12). If a cluster blocks outbound HTTPS, `config.toml` sets `notify_from = "login"`, and every slurmkit command run on a login node sends due events: it folds, finds unsent finals and failures, and claims and sends them the same way.
+- Guarantee: at most once per event, because every send is a claim first. A claim whose body records an error is shown by `status`.
+
+## 8. Several clusters
+
+Each cluster's checkout has its own `.slurmkit/state/` (not in git). To compare across clusters, commit `slurmkit results NAME -o results/<collection>-<cluster>.csv`. Merging state across clusters is out of scope for 1.0.
+
+## 9. Command line
+
+```
+slurmkit init                      create .slurmkit/config.toml (asks for account, partition, and state/log folders under $HOME)
+slurmkit new PATH                  write a starter collection.py
+slurmkit plan PATH                 what submit would do: new, changed, done, active, failed, at max attempts
+slurmkit submit PATH [--runs ...]  claim, submit arrays, submit a finalizer; safe to rerun
+slurmkit run PATH RUN              run one run locally, in the foreground, with the same wrapper (debugging)
+slurmkit status [NAME|PATH]        one line per collection, or a summary of one
+slurmkit show NAME [--state ...]   per-run table: state, cause, attempt, runtime, metrics
+slurmkit logs NAME RUN [--tail N]  the run's latest attempt log
+slurmkit resubmit NAME --cause timeout|oom|... | --state failed | --changed | --runs ...
+slurmkit cancel NAME [--runs ...]
+slurmkit results NAME [-o runs.csv]   params + state + cause + metrics; also slurmkit.load(NAME).frame()
+slurmkit notify test|final
+slurmkit doctor                    check this cluster's assumptions (section 11)
+```
+
+Every command accepts `--json`. Errors are one line; usage errors exit 2. `retry` in the definition is only the default overrides for `resubmit --cause`; nothing is resubmitted automatically in 1.0.
+
+## 10. Package layout (full rewrite)
+
+```
+slurmkit/
+  define.py      Collection, Run, Resources, grid, command rendering, spec hashing
+  load.py        import a collection file
+  store.py       publish, claim, names, read; fact name parsing
+  fold.py        pure function: definition + facts + observations -> run states
+  recover.py     bind or void stale groups
+  backend/       slurm.py (sbatch/squeue/sacct/scancel), local.py (subprocess), fake.py (tests)
+  render.py      array script, wrapper, manifest
+  submit.py      plan, claim, group, submit, finalizer
+  diagnose.py    causes and log tails
+  results.py     DataFrame / CSV
+  notify.py      routes, claims, sending
+  job.py         runtime helper used inside jobs
+  doctor.py      cluster checks
+  cli.py         thin command layer: argparse, plain text with ANSI colour on terminals, --json
+```
+
+**Dependencies:** none required. Python ≥ 3.10; `tomli` only on 3.10 (`tomllib` is in the standard library from 3.11); HTTP through `urllib`. `pandas` is optional, for `.frame()`. The job helper and the finalizer run inside each experiment's own environment, so installing slurmkit must never conflict with a project's packages.
+
+Tests:
+
+- `fold` is tested with generated interleavings of claims, crashes and scheduler observations, without a filesystem or scheduler.
+- `store` is tested with real processes racing on one folder.
+- The wrapper is tested with real signals.
+- End-to-end tests use the fake SLURM.
+
+## 11. Assumptions to verify per cluster (`slurmkit doctor`)
+
+1. `link` is exclusive across login and compute nodes.
+2. New files appear in other nodes' listings within seconds.
+3. Node clocks agree within a minute.
+4. `--dependency=afterany` fires after arrays end, including cancelled and requeued jobs.
+5. Requeued jobs keep their id and set `SLURM_RESTART_COUNT`.
+6. On a time limit, `scancel` or requeue, the wrapper (the batch script) receives TERM, forwards it, and records the command's real status.
+7. Job names are searchable with `sacct --name`.
+8. Compute nodes can reach the notification endpoints.
+9. Listing a folder of 50,000 entries takes under a second.
+10. The submission-rate limit and how an array counts toward it (read from `SchedulerParameters`; the error text is recognised by `submit`).
+
+`doctor` runs the login-node checks directly and submits one small two-node job for the rest (a few minutes on an idle partition).
+
+## 12. Results on Misha
+
+Three probe runs on 2026-11-19 (Slurm 24.11.7, GPFS project space, partition `day`, CPU-only jobs, 30 submissions in all). Scripts: `skprobe.py`, `trapbody.sh`, `submit_all.sh`, `submit_slot.sh` (run 1); `wrapper.sh`, `child.py`, `bigdir.py`, `submit_probe2.sh` (run 2); `wrap3.sh`, `submit_probe3.sh` (run 3). Each claim below was checked against `sacct` and the files the jobs wrote.
+
+| # | Assumption | Result | Consequence for the design |
+|---|---|---|---|
+| 1 | `link` and `O_EXCL` are exclusive across nodes | Slotted race: 9 contenders (4 on each of two compute nodes, 1 on the login node) tried the same name at the same instant, 15 ms apart, about 1,385 names per method. Wins were split across all three nodes (`link`: 66 / 1,014 / 304; `O_EXCL`: 255 / 595 / 535). **0 double wins, 0 files whose content disagreed with the winner**, for both methods. (A first, unslotted race let one node run ahead, so it did not test cross-node contention.) | Claims by `link` are safe on Misha. Keep `link` (it also guarantees the body is complete before the name appears) |
+| 2 | New files are visible on other nodes quickly | Round trip between two compute nodes through `listdir` polling: p50 12 ms, p95 15 ms, max 21 ms, 0 misses in 200 rounds | No caching delay to design around; a fold sees facts within milliseconds |
+| 3 | Clocks agree | File mtime minus node clock: under 2 ms on both nodes | Clocks are fine for display and the 10-minute recovery delay; still not used for ordering |
+| 4 | `afterany` | Fired 3 s after the last array task ended; the finalizer's own `sacct` showed all 3 tasks final (COMPLETED, FAILED 3, COMPLETED). Also fired when the dependency was cancelled while running, and when it was cancelled while still pending (never started) | The finalizer design works, including after `slurmkit cancel` |
+| 5 | Requeue | `scontrol requeue`: `sacct -D` shows a REQUEUED row (Restarts 0), then the rerun under the **same job id** (Restarts 1), started 2.5 min later. `SLURM_RESTART_COUNT` is unset on the first run and 1 on the rerun. Without `--open-mode=append` the rerun truncated the log | Facts per restart (`r0`, `r1`, …); restart = `SLURM_RESTART_COUNT` or 0; append-mode logs |
+| 6 | Which kills run the job's EXIT trap | The EXIT trap ran after `scancel`, a time limit and a requeue, but `$?` in it was **0** each time. Only an explicit TERM trap saw the signal (143). After an OOM kill, the batch script continued (the child got 137) | The wrapper records the command's own status; never `$?` from an EXIT trap |
+| 7 | Job name and comment in accounting | `sacct --name=<collection>.<token>` finds the job. `--comment` is not stored (`AccountingStoreFlags=job_env,job_script`) | Token in the job name; recovery by `sacct --name` |
+| 8 | Missing `--output` folder | The job ran and finished COMPLETED; its output was silently lost | Create log folders before every `sbatch` |
+| 9 | Cost | Publish (write, fsync, link, unlink): p50 1.3 ms, p95 1.6 ms, max 230 ms. Listing 2,000 files: 0.6 ms. Reading 500 small files: 9 ms | 10,000 facts cost about 15 s to write in total (spread over many jobs) and milliseconds to list |
+| 10 | Who receives TERM / USR1 (run 2, wrapper started from `--wrap`) | On a time limit, `scancel` and requeue, only the batch shell got the signal; it died, and the wrapper and its Python child were then SIGKILLed with no trap run and no fact written. `--signal=B:USR1@90` likewise killed the batch shell (job FAILED, signal 10). A command started with `srun` did get TERM on the time limit and finished its 5 s checkpoint (step COMPLETED) | The wrapper must be the batch script itself, trap TERM and USR1, and forward them (row 13) |
+| 11 | Large folder | 50,000 publishes from one job: 71 s (1.4 ms each). Listing 50,000 entries: 14 ms on the compute node, 0.26 s on the login node (cold), 18 ms (warm) | One flat state folder per collection is fine at 10,000-run scale |
+| 12 | Network from compute nodes | HTTPS to Slack (302), Discord (200) and PyPI (200) works | Notifications can be sent from jobs |
+| 13 | Wrapper as the batch script | Run 3: the wrapper as the batch script, with and without forwarding to the command's process group. Without forwarding (same or own process group), the wrapper's TERM trap ran but the Python child never got a signal and was SIGKILLed 29 s later (batch step CANCELLED, signal 9). With forwarding, the child got one TERM (two under `srun`), finished its checkpoint, and the wrapper published the real exit status, for a time limit, `scancel` and requeue (the r0 exit fact was recorded before the rerun). With `--signal=B:USR1@90`, the forwarded USR1 led to a checkpoint and exit 3, and `sacct` showed FAILED 3:0 | Wrapper = batch script; trap TERM and USR1; forward once to the command's process group; idempotent handlers |
+| 14 | `afterany` on a requeued job | The dependent job waited for the rerun to finish (it started 1 s after the rerun's end), not for the requeue | The finalizer sees the requeued attempt's final state |
+
+Also seen (run 2): an array task's exit status reached `sacct` (FAILED 2:0) through the wrapper; `--open-mode=append` kept both runs' output of a requeued job; a background command of a non-interactive bash has SIGINT ignored (under `srun` it does not).
+
+Also seen: `sacct` reports a time-limit kill as TIMEOUT on the job row and CANCELLED (signal 15) on the batch step, an OOM kill as OUT_OF_MEMORY (exit 0:125), and a user cancel as `CANCELLED by <uid>`. The job row is authoritative. Array tasks get their own `SLURM_JOB_ID`; facts use `<array id>_<task>`, which `sacct` accepts. Limits: `jobs_per_user_per_hour=200`, `max_array_tasks=10000`, `MaxArraySize=100001`, `KillWait=30s`. The hourly limit is enforced by YCRC's `ycrc_throttle` submit plugin with the `jobs_per_user_per_hour` parameter of upstream Slurm's `job_submit/throttle`. The upstream plugin counts once per submission (an array counts once), drains 20 every 6 minutes, and rejects with "Reached jobs per hour limit" ([source](https://raw.githubusercontent.com/SchedMD/slurm/master/src/plugins/job_submit/throttle/job_submit_throttle.c)). YCRC's source is not public, so this is likely but not verified for Misha.
+
+## 13. Risks and open questions
+
+- **Submission limits.** Misha allows 200 submissions per user per hour. Upstream Slurm's throttle counts an array once, and YCRC's plugin is probably the same (section 12). If it counted tasks, incremental `submit` would still finish a large sweep, slowly.
+- If `link` is not exclusive on some filesystem, `mkdir` is the fallback claim (exclusive on every POSIX filesystem, including NFS).
+- The finalizer is an extra job per `submit` call.
+- A run whose command ignores TERM loses up to `KillWait` of work on a time limit; `signal_before_end` is the documented fix.
+
+## 14. Decisions (2026-11-19)
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Where state and logs live | `.slurmkit/` in the checkout, with `state_dir` / `log_dir` overrides; `init` and `doctor` warn when the checkout is under `$HOME` (section 5) |
+| 2 | Params → command-line flags | `flags="kebab"` by default, also `"as_is"` and `"hydra"`; `False`/`None` omitted; format string or callable for anything else (section 4) |
+| 3 | COMPLETED without the `done` file | Failed, cause `no_result`; the file counts only if this attempt created or changed it (section 4) |
+| 4 | Terminal output | Plain text with ANSI colour, plus `--json`; no Rich |
+| 5 | Notification routes | Slack, Discord, webhook and `command`; no email route, no AI callback (section 7) |
+| 6 | Dependencies | None required; argparse, urllib, TOML config; Python ≥ 3.10 (`tomli` on 3.10); `pandas` optional (section 10) |
+| 7 | Branches and release | 0.2 is not released. 1.0 is built on a `slurmkit-1.0` branch from the 0.2 branch tip, replacing `src/slurmkit`; merged into `main` and tagged `v1.0.0` when done. Projects that use 0.1.x (`transformer-theories-survey-eval`) pin `slurmkit<0.2` until they are ported |
+
+## 15. Delivery plan
+
+1. **Core:** `define`, `store`, `fold`, fake backend. `fold` tested with generated interleavings of claims, crashes and scheduler states; `store` with real processes racing on one folder.
+2. **Submission:** rerunnable `submit`, recovery, the wrapper, the local backend and `slurmkit run`; end-to-end tests on the fake SLURM.
+3. **Commands and notifications:** `status`, `show`, `logs`, `results`, `cancel`, `resubmit`, the finalizer, routes; then `doctor` from the probe scripts.
+4. **Misha check:** a 20-task CPU sweep exercising timeout → resume, OOM → more memory, cancel, requeue, the finalizer and a test Slack webhook; results checked against `sacct`.
+5. **Pilot:** port one `transformer-theories-survey-eval` sweep.
+6. **Release:** docs, agent skill, showcase site, `v1.0.0`.
