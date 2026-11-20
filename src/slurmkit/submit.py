@@ -22,6 +22,7 @@ from .project import Project
 from .protocol import bind_submitted, claim_attempt, group_bind, job_name, new_token, publish_manifest, void_group
 from .render import Task, render_script, render_tasks
 from .store import Store
+from .workspace import relative_source
 
 __all__ = ["Choice", "Plan", "SubmitReport", "done_checker", "plan_new", "plan_resubmit", "submit"]
 
@@ -165,6 +166,13 @@ def done_checker(project: Project, collection: Collection) -> Callable[[str], bo
     return check
 
 
+def _notify_failures(project: Project) -> bool:
+    """Whether jobs send ``job_failed`` themselves (a route wants it and ``notify.from`` is "job")."""
+    from . import notify
+
+    return notify.mode(project) == "job" and bool(notify.routes(project, "job_failed"))
+
+
 def _git(root: Path) -> dict[str, Any] | None:
     try:
         commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
@@ -209,6 +217,8 @@ def submit(
         return report
 
     git = _git(project.root)
+    source = relative_source(project, collection)
+    notify_failures = _notify_failures(project)
     scripts = project.scripts_dir / collection.name
     sbatch_out = project.log_dir / collection.name / "_sbatch"
     def one(group: Group) -> None:
@@ -226,6 +236,7 @@ def submit(
             log = str(project.log_dir / collection.name / run.id / f"a{n}.log")
             details = {
                 "reason": choice.reason,
+                "source": source,
                 "overrides": dict(choice.overrides),
                 "params": run.params,
                 "spec_hash": collection.spec_hash(run),
@@ -254,12 +265,12 @@ def submit(
             render_script(
                 collection, token=token, group=group.index, sbatch_args=group.sbatch_args,
                 state_dir=store.folder.resolve(), tasks_file=tasks_file.resolve(),
-                sbatch_output_dir=sbatch_out.resolve(), project_root=project.root,
+                sbatch_output_dir=sbatch_out.resolve(), project_root=project.root, notify_failures=notify_failures,
             )
         )
         publish_manifest(
             store, token, group.index, [f"{t.run}~a{t.attempt}" for t in tasks], collection=collection.name,
-            details={"script": str(script), "tasks_file": str(tasks_file), "sbatch_args": group.sbatch_args}, now=now(),
+            details={"script": str(script), "tasks_file": str(tasks_file), "sbatch_args": group.sbatch_args, "source": source}, now=now(),
         )
         sbatch_out.mkdir(parents=True, exist_ok=True)
         if group_bind(store, token, group.index) is not None:

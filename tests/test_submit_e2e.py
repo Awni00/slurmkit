@@ -76,6 +76,15 @@ def coll(runs, **kw):
     return Collection(name="e2e", command=[sys.executable, "train.py"], runs=runs, **kw)
 
 
+def wait_for_line(path, text, timeout=30.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists() and text in path.read_text():
+            return
+        time.sleep(0.02)
+    raise TimeoutError(f"{text!r} not in {path}")
+
+
 def snap(c, proj, backend, **kw):
     return refresh(c, Store(proj.collection_state(c.name)), backend, done_exists=done_checker(proj, c), **kw)
 
@@ -111,7 +120,7 @@ def test_submit_runs_groups_and_records_outcomes(proj, local):
 
 
 def test_time_limit_forwards_term_and_the_command_checkpoints(proj, local):
-    be = local(time_limit=1.0, kill_wait=10)
+    be = local(time_limit=3.0, kill_wait=10)  # long enough for Python to install its handler under load
     c = coll([Run("slow", {"mode": "ok", "sleep": 30})])
     submit(plan_new(snap(c, proj, be)), proj, be)
     be.wait(30)
@@ -137,9 +146,8 @@ def test_cancel_and_requeue(proj, local):
     c = coll([Run("cancel_me", {"mode": "ok", "sleep": 30}), Run("requeue_me", {"mode": "ok", "sleep": 3})])
     report = submit(plan_new(snap(c, proj, be)), proj, be)
     array = report.groups[0].array_id
-    be.wait_for(f"{array}_0", "RUNNING")
-    be.wait_for(f"{array}_1", "RUNNING")
-    time.sleep(0.5)
+    for run in ("cancel_me", "requeue_me"):  # wait until each program runs (and has its signal handler)
+        wait_for_line(proj.log_dir / f"e2e/{run}/a1.log", "train start")
     be.cancel([f"{array}_0"])
     be.requeue(f"{array}_1")
     be.wait(60)

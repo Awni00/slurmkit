@@ -53,6 +53,8 @@ class _Array:
     output: str | None
     time_limit: float | None
     env: dict = field(default_factory=dict)
+    after: tuple[str, ...] = ()  # --dependency=afterany:<ids>
+    begin: float = 0.0  # --begin=now+<seconds>
 
 
 class LocalBackend:
@@ -85,10 +87,18 @@ class LocalBackend:
             from ..define import parse_time
 
             limit = float(parse_time(_directive(text, "time")))
+        options = [*args, *(f"--{k}={v}" for k, v in re.findall(r"^#SBATCH\s+--(dependency|begin)=(\S+)", text, re.MULTILINE))]
+        after: tuple[str, ...] = ()
+        begin = 0.0
+        for opt in options:
+            if opt.startswith("--dependency=afterany:"):
+                after = tuple(opt.split(":", 1)[1].split(":"))
+            elif opt.startswith("--begin=now+"):
+                begin = time.time() + float(opt.split("+", 1)[1])
         with self._lock:
             array_id = str(next(self._ids))
             tasks = [_Task(f"{array_id}_{i}", i) for i in range(size)]
-            self.arrays[array_id] = _Array(array_id, job_name, script, tasks, parallel, time.time(), output, limit)
+            self.arrays[array_id] = _Array(array_id, job_name, script, tasks, parallel, time.time(), output, limit, after=after, begin=begin)
         return array_id
 
     def query(self, job_ids: Sequence[str], history: Iterable[str] = ()) -> dict[str, JobRecord]:
@@ -220,6 +230,10 @@ class LocalBackend:
                             task.state = task.stop_reason
                         else:
                             task.state = "COMPLETED" if rc == 0 else "FAILED"
+                    if now < arr.begin or any(
+                        t.state in ("PENDING", "RUNNING") for dep in arr.after if dep in self.arrays for t in self.arrays[dep].tasks
+                    ):
+                        continue
                     for task in arr.tasks:
                         if running >= arr.parallel:
                             break
