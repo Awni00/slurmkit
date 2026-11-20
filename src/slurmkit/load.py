@@ -1,0 +1,81 @@
+"""Import collection definitions from Python files."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+from .define import Collection, DefinitionError
+from .project import find_root
+
+__all__ = ["load_collection", "load_collections"]
+
+
+def load_collections(path: str | os.PathLike) -> list[Collection]:
+    """Import ``path`` and return its ``COLLECTION`` (or every entry of ``COLLECTIONS``).
+
+    The file's folder and the project root are put on ``sys.path`` while it is imported,
+    so definitions can import helpers that live next to them or in the project.
+    """
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise DefinitionError(f"No collection file at {path}")
+    module_name = "_slurmkit_def_" + hashlib.sha1(str(path).encode()).hexdigest()[:12]
+    extra = [str(path.parent)]
+    root = find_root(path.parent)
+    if root is not None:
+        extra.append(str(root))
+    added = [p for p in extra if p not in sys.path]
+    sys.path[:0] = added
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise DefinitionError(f"Cannot import {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except DefinitionError:
+            raise
+        except Exception as exc:
+            raise DefinitionError(f"Importing {path} failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            sys.modules.pop(module_name, None)
+    finally:
+        for p in added:
+            try:
+                sys.path.remove(p)
+            except ValueError:
+                pass
+
+    if hasattr(module, "COLLECTIONS"):
+        found = list(module.COLLECTIONS)
+    elif hasattr(module, "COLLECTION"):
+        found = [module.COLLECTION]
+    else:
+        raise DefinitionError(f"{path} defines neither COLLECTION nor COLLECTIONS.")
+    names: set[str] = set()
+    for item in found:
+        if not isinstance(item, Collection):
+            raise DefinitionError(f"{path}: expected slurmkit.Collection objects, got {type(item).__name__}.")
+        if item.name in names:
+            raise DefinitionError(f"{path}: two collections are named {item.name!r}.")
+        names.add(item.name)
+        item.source = str(path)
+    return found
+
+
+def load_collection(path: str | os.PathLike, name: str | None = None) -> Collection:
+    """The single collection in ``path``, or the one called ``name``."""
+    found = load_collections(path)
+    if name is not None:
+        for item in found:
+            if item.name == name:
+                return item
+        raise DefinitionError(f"{path} has no collection named {name!r} (found: {', '.join(c.name for c in found)}).")
+    if len(found) != 1:
+        raise DefinitionError(f"{path} defines {len(found)} collections; pick one by name ({', '.join(c.name for c in found)}).")
+    return found[0]

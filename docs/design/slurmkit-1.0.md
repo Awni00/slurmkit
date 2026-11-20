@@ -133,7 +133,7 @@ Names use `~` as the separator (it cannot appear in names or ids).
    1. `squeue` lists it: pending or running (with the restart count).
    2. `sacct` has a final row with `End` set: that state. A reader publishes it as an `obs` fact.
    3. An `obs` fact for the highest restart: that state.
-   4. An `exit` fact for the highest restart: *finishing* (the command returned; SLURM has not recorded the end yet).
+   4. An `exit` fact for the highest restart: *finishing* (the command returned; SLURM has not recorded the end yet). If the scheduler answered, has no record of the job (accounting forgot it before any refresh saw its end) and the exit report is older than the recovery delay, the state is inferred from the report: status 0 → COMPLETED, otherwise FAILED, marked as inferred. A report that says the wrapper was signalled (time limit, cancel, requeue) gives *unknown* instead, because the command's status then says nothing about the job's outcome.
    5. Bound, but no record anywhere: *unknown*.
    6. Not yet bound and younger than 10 minutes: *submitting*.
 5. **Diagnosis** of a final state: `COMPLETED` with a `done` fact for this attempt (any restart) → `ok`. `COMPLETED` without it, when `done` is configured → `no_result`. `FAILED` → `error`. `TIMEOUT`, `OUT_OF_MEMORY`, `PREEMPTED`, `NODE_FAIL`, `CANCELLED*` → `timeout`, `oom`, `preempted`, `node_fail`, `cancelled`. The job row of `sacct` decides; step rows are ignored (a time limit shows as CANCELLED on the batch step, section 12).
@@ -141,7 +141,9 @@ Names use `~` as the separator (it cannot appear in names or ids).
 
 If two readers published different `obs` states for one restart (it should not happen, since both require `End` set), the fold uses the `sacct` row when available and otherwise the lexicographically first, and `doctor` reports the conflict.
 
-Ordering uses attempt and restart numbers only. Times are for display and the 10-minute recovery delay.
+**Which jobs `sacct` is asked about.** Every latest attempt's job is looked up in the queue (`squeue`). Accounting (`sacct`) is asked only when a newer state is possible: there is no `obs` fact yet, the last `obs` state is PREEMPTED or NODE_FAIL (SLURM may requeue), or an `exit` or `done` fact comes from a later restart than the last `obs`. Without that rule, a stored PREEMPTED would hide the COMPLETED of a requeued rerun that finished between two refreshes.
+
+Ordering uses attempt and restart numbers only. Times are for display, the 10-minute recovery delay, and the age of an exit report.
 
 ### Why this is safe
 
@@ -182,7 +184,7 @@ The rendered array script **is** the wrapper: SLURM signals only the batch scrip
    - **USR1**: if the collection sets `signal_before_end="10m"`, the script requests `--signal=B:USR1@600` and the wrapper forwards USR1 the same way. This is the hook for checkpoints that take longer than `KillWait`.
    - The wrapper loops on `wait` until the command is gone, then takes its real exit status.
    - A command that runs `srun` receives TERM twice on a time limit: once from SLURM through its step and once forwarded. Signal handlers must be idempotent. `slurmkit.job()` provides one (`job.stop_requested`, a flag set by TERM or USR1).
-5. Publishes `exit~r<R>~<status>`, and `done~r<R>` if the `done` file was created or changed. A failed publish is printed but does not change the status. On a non-zero status it sends the `job_failed` notification (section 7).
+5. Publishes `exit~r<R>~<status>` with the time and, if the wrapper received TERM or USR1, the signal in its body, and `done~r<R>` if the `done` file was created or changed. A failed publish is printed but does not change the status. On a non-zero status it sends the `job_failed` notification (section 7).
 6. Exits with the command's status, so `sacct` shows FAILED with the right code. After a time limit or cancel, the job row still reads TIMEOUT or CANCELLED even when the command exited 0.
 
 The wrapper never uses `$?` in an EXIT trap: on Misha it is 0 after `scancel`, a time limit or a requeue (section 12, row 6).
