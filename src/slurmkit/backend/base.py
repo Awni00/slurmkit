@@ -12,6 +12,7 @@ __all__ = [
     "JobRecord",
     "LIVE_STATES",
     "SubmitLimitError",
+    "SubmitRejected",
     "normalize_state",
 ]
 
@@ -89,7 +90,11 @@ class BackendError(RuntimeError):
     """The scheduler could not be asked (command failed, timed out, or gave unparsable output)."""
 
 
-class SubmitLimitError(BackendError):
+class SubmitRejected(BackendError):
+    """The scheduler refused a submission (bad arguments, unknown partition...): nothing was submitted."""
+
+
+class SubmitLimitError(SubmitRejected):
     """The scheduler refused a submission because of a per-user submission limit."""
 
 

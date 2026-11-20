@@ -38,6 +38,7 @@ __all__ = [
     "publish_manifest",
     "publish_observations",
     "recover",
+    "void_group",
 ]
 
 
@@ -93,6 +94,12 @@ def bind_submitted(store: FactStore, token: str, group: int, array_id: str) -> s
     if won or body.get("job") == array_id:
         return "bound"
     return "void" if body.get("void") else "other"
+
+
+def void_group(store: FactStore, token: str, group: int, why: str) -> bool:
+    """Mark a group as never submitted (only after the scheduler definitely refused it)."""
+    won, _ = store.claim_json(facts.bind(token, group), {"void": True, "why": why, "by": "submit", **_origin()})
+    return won
 
 
 def bind_from_job(store: FactStore, token: str, group: int, array_id: str) -> bool:

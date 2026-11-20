@@ -166,10 +166,10 @@ About 2–4 facts per attempt plus 2 per array. A 10,000-run sweep is about 25,0
 3. For each group, one at a time, with one random `token` per `submit` call:
    1. **Claim** `<run>~a<n>~intent` for each run. Runs whose claim fails are dropped.
    2. **Publish the manifest** of the runs that remain.
-   3. **Render** the array script: absolute paths only, because SLURM runs a spooled copy.
+   3. **Render** the array script and its task file: absolute paths only, because SLURM runs a spooled copy. Per-task details (run, attempt, command, folders) go in the task file, which the script sources, because clusters cap the batch script's size (Misha: `max_script_size=50000` bytes).
    4. `mkdir -p` the log folders, then `sbatch --array=0-K%max_parallel --job-name=<collection>.<token>.g<g> --output=<logs>/_sbatch/%A_%a.out`.
    5. **Claim `bind`** = the array id. If the claim loses to `void`, run `scancel` on the array and report it. If it loses to the same id (the wrapper got there first), nothing to do.
-   6. If `sbatch` fails with a submission-limit error, stop and print "N runs left; run `slurmkit submit` again later". The group's intents stay unbound and are voided by recovery after 10 minutes, and the next `submit` re-plans those runs.
+   6. If `sbatch` refuses the job (a submission limit, an unknown partition), nothing was submitted, so `submit` voids the group at once; on a submission limit it stops and prints "N runs left; run `slurmkit submit` again later". If `sbatch` fails without a definite answer (a timeout), the job may exist: the group stays unbound and recovery decides by looking it up.
 4. **Finalizer:** submit one tiny job, `--dependency=afterany:<this call's array ids>`, named `<collection>.final`, that runs `slurmkit notify final`. Earlier finalizers are never cancelled (section 7).
 
 ### The job wrapper
@@ -182,6 +182,8 @@ The rendered array script **is** the wrapper: SLURM signals only the batch scrip
 4. Runs the command in the background in its own process group (`set -m`) and waits for it. While the command runs:
    - **TERM** (time limit, `scancel`, requeue, preemption) reaches only the wrapper. It forwards TERM once to the command's process group and keeps waiting, so the command can finish a checkpoint within `KillWait` (30 s on Misha). Without forwarding, the command gets no signal at all and is killed with SIGKILL.
    - **USR1**: if the collection sets `signal_before_end="10m"`, the script requests `--signal=B:USR1@600` and the wrapper forwards USR1 the same way. This is the hook for checkpoints that take longer than `KillWait`.
+   - The command is a shell function, so bash runs it in a subshell. That subshell traps TERM, USR1 and INT with a no-op, so the forwarded signal does not kill it before the command finishes its checkpoint (a trapped signal, unlike an ignored one, resets to its default in the programs the subshell starts). Found by the end-to-end tests: without it, the wrapper exited with 143 while the command was still checkpointing.
+   - INT is forwarded too, so Ctrl-C reaches the command in `slurmkit run`.
    - The wrapper loops on `wait` until the command is gone, then takes its real exit status.
    - A command that runs `srun` receives TERM twice on a time limit: once from SLURM through its step and once forwarded. Signal handlers must be idempotent. `slurmkit.job()` provides one (`job.stop_requested`, a flag set by TERM or USR1).
 5. Publishes `exit~r<R>~<status>` with the time and, if the wrapper received TERM or USR1, the signal in its body, and `done~r<R>` if the `done` file was created or changed. A failed publish is printed but does not change the status. On a non-zero status it sends the `job_failed` notification (section 7).
@@ -212,7 +214,8 @@ slurmkit init                      create .slurmkit/config.toml (asks for accoun
 slurmkit new PATH                  write a starter collection.py
 slurmkit plan PATH                 what submit would do: new, changed, done, active, failed, at max attempts
 slurmkit submit PATH [--runs ...]  claim, submit arrays, submit a finalizer; safe to rerun
-slurmkit run PATH RUN              run one run locally, in the foreground, with the same wrapper (debugging)
+slurmkit run PATH RUN              run one run locally, in the foreground, with the same wrapper (debugging;
+                                   records nothing, results go to a scratch folder unless --real-results)
 slurmkit status [NAME|PATH]        one line per collection, or a summary of one
 slurmkit show NAME [--state ...]   per-run table: state, cause, attempt, runtime, metrics
 slurmkit logs NAME RUN [--tail N]  the run's latest attempt log

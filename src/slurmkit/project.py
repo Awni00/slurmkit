@@ -19,7 +19,7 @@ __all__ = ["CONFIG_DIR", "CONFIG_FILE", "ConfigError", "Project", "find_root"]
 CONFIG_DIR = ".slurmkit"
 CONFIG_FILE = "config.toml"
 _RESOURCE_KEYS = {f.name for f in fields(Resources)}
-_KNOWN_SECTIONS = {"defaults", "paths", "notify"}
+_KNOWN_SECTIONS = {"defaults", "paths", "notify", "submit"}
 
 
 class ConfigError(ValueError):
@@ -102,6 +102,14 @@ class Project:
         if "extra" in table:
             table["extra"] = tuple(table["extra"])
         return Resources(**table)
+
+    @property
+    def max_array_size(self) -> int:
+        """Largest array slurmkit submits (clusters cap it; Misha allows 10,000 tasks)."""
+        value = (self.config.get("submit") or {}).get("max_array_size", 1000)
+        if not isinstance(value, int) or value < 1:
+            raise ConfigError("[submit] max_array_size must be a positive integer.")
+        return value
 
     @property
     def notify(self) -> Mapping[str, Any]:

@@ -39,6 +39,7 @@ __all__ = [
 # a leading '.' would hide the file, so names must start with a letter, digit or underscore.
 NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._+=-]{0,119}$")
 FLAG_STYLES = ("kebab", "as_is", "hydra")
+_RETRY_CAUSES = frozenset({"no_result", "error", "setup", "timeout", "oom", "preempted", "node_fail", "cancelled"})
 _RESERVED_FORMAT_KEYS = ("run", "collection")
 
 
@@ -117,6 +118,82 @@ class Resources:
         if "extra" in out:
             out["extra"] = list(out["extra"])
         return out
+
+    def with_overrides(self, overrides: Mapping[str, Any]) -> "Resources":
+        """Apply resubmission overrides: ``{"mem": "x1.5", "time": "x2", "partition": "bigmem"}``.
+
+        ``x<factor>`` multiplies the current ``mem`` or ``time``; any other value replaces the
+        field. Keys that are not resource fields (e.g. ``resume``) are ignored here.
+        """
+        values = {}
+        for key, value in overrides.items():
+            if key not in _RESOURCE_FIELDS or key == "extra":
+                continue
+            if isinstance(value, str) and value.startswith("x"):
+                current = getattr(self, key)
+                if key not in ("mem", "time"):
+                    raise DefinitionError(f"Override {key}={value!r}: only mem and time can be multiplied.")
+                if current is None:
+                    raise DefinitionError(f"Override {key}={value!r}: no {key} is set to multiply.")
+                try:
+                    factor = float(value[1:])
+                except ValueError:
+                    raise DefinitionError(f"Override {key}={value!r}: expected x<number>, e.g. x1.5.") from None
+                values[key] = _scale_mem(current, factor) if key == "mem" else _scale_time(current, factor)
+            else:
+                values[key] = value
+        return replace(self, **values)
+
+
+RESOURCE_OVERRIDE_KEYS = frozenset({"partition", "time", "mem", "cpus", "gpus", "nodes", "ntasks", "account", "qos", "constraint"})
+OVERRIDE_KEYS = RESOURCE_OVERRIDE_KEYS | {"resume"}
+_RESOURCE_FIELDS = RESOURCE_OVERRIDE_KEYS | {"extra"}
+_MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)B?\s*$", re.IGNORECASE)
+_MEM_UNITS = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def _scale_mem(value: str, factor: float) -> str:
+    m = _MEM_RE.match(str(value))
+    if not m:
+        raise DefinitionError(f"Cannot multiply mem={value!r}; use a value like 32G or 500M.")
+    mb = float(m.group(1)) * _MEM_UNITS[m.group(2).upper()] * factor
+    mb = int(-(-mb // 1))  # round up to whole MB
+    return f"{mb // 1024}G" if mb % 1024 == 0 else f"{mb}M"
+
+
+def parse_time(value: str) -> int:
+    """SLURM time limit -> seconds (``M``, ``M:S``, ``H:M:S``, ``D-H``, ``D-H:M``, ``D-H:M:S``)."""
+    text = str(value).strip()
+    days = 0
+    if "-" in text:
+        d, text = text.split("-", 1)
+        days = int(d)
+        parts = [int(p) for p in text.split(":")]
+        h, m, s = (parts + [0, 0])[:3]
+    else:
+        parts = [int(p) for p in text.split(":")]
+        if len(parts) == 1:
+            h, m, s = 0, parts[0], 0
+        elif len(parts) == 2:
+            h, m, s = 0, parts[0], parts[1]
+        else:
+            h, m, s = parts[:3]
+    return ((days * 24 + h) * 60 + m) * 60 + s
+
+
+def format_time(seconds: int) -> str:
+    days, rest = divmod(int(seconds), 86400)
+    h, rest = divmod(rest, 3600)
+    m, s = divmod(rest, 60)
+    return f"{days}-{h:02d}:{m:02d}:{s:02d}" if days else f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _scale_time(value: str, factor: float) -> str:
+    try:
+        seconds = parse_time(value)
+    except ValueError:
+        raise DefinitionError(f"Cannot multiply time={value!r}; use a SLURM time like 04:00:00 or 1-00:00:00.") from None
+    return format_time(int(-(-seconds * factor // 1)))
 
 
 # --------------------------------------------------------------------------- runs
@@ -278,6 +355,12 @@ class Collection:
             raise DefinitionError(f"{self.name}: command must be a list, a string or a callable.")
         if isinstance(self.command, (list, tuple)) and not self.command:
             raise DefinitionError(f"{self.name}: command is empty.")
+        for cause, overrides in dict(self.retry).items():
+            if cause not in _RETRY_CAUSES:
+                raise DefinitionError(f"{self.name}: retry cause {cause!r} is unknown; use {', '.join(sorted(_RETRY_CAUSES))}.")
+            unknown = set(overrides) - OVERRIDE_KEYS
+            if unknown:
+                raise DefinitionError(f"{self.name}: retry[{cause!r}] has unknown override(s) {', '.join(sorted(unknown))}.")
         for attr in ("max_attempts", "max_parallel"):
             value = getattr(self, attr)
             if value is not None and (not isinstance(value, int) or value < 1):

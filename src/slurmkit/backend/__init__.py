@@ -7,8 +7,10 @@ from .base import (
     BackendError,
     JobRecord,
     SubmitLimitError,
+    SubmitRejected,
     normalize_state,
 )
+from .slurm import SlurmBackend
 from .fake import FakeScheduler
 
 __all__ = [
@@ -18,6 +20,8 @@ __all__ = [
     "FakeScheduler",
     "JobRecord",
     "LIVE_STATES",
+    "SlurmBackend",
     "SubmitLimitError",
+    "SubmitRejected",
     "normalize_state",
 ]
