@@ -18,7 +18,7 @@ from .backend import default_backend
 from .backend.base import Backend, BackendError
 from .define import OVERRIDE_KEYS, Collection, DefinitionError
 from .finalizer import run_finalizer, submit_finalizer, wanted as finalizer_wanted
-from .fold import RunState, Snapshot
+from .fold import RunState, Snapshot, status_rank
 from .project import CONFIG_DIR, CONFIG_FILE, ConfigError, Project, find_root
 from .results import read_metrics, rows as result_rows, runtime, to_csv, to_json
 from .store import Store, StoreError
@@ -82,15 +82,11 @@ def _status_of(st: RunState) -> str:
     return st.cause if st.phase == "final" else st.phase
 
 
-_ORDER = ["ok", "running", "finishing", "pending", "submitting", "new", "unknown", "error", "setup", "no_result",
-          "timeout", "oom", "preempted", "node_fail", "cancelled"]
-
-
 def _counts(snap: Snapshot) -> dict[str, int]:
     counts: dict[str, int] = {}
     for st in snap.runs.values():
         counts[_status_of(st)] = counts.get(_status_of(st), 0) + 1
-    return dict(sorted(counts.items(), key=lambda kv: _ORDER.index(kv[0]) if kv[0] in _ORDER else 99))
+    return dict(sorted(counts.items(), key=lambda kv: status_rank(kv[0])))
 
 
 def _counts_text(counts: dict[str, int], style: Style) -> str:
@@ -285,6 +281,10 @@ def _print_plan(plan: Plan, report: SubmitReport, out: Out, verb: str) -> None:
             names = [ch.run for ch in g.choices]
             shown = ", ".join(names[:4]) + (f", … ({len(names)})" if len(names) > 4 else "")
             out.print(f"    {' '.join(g.sbatch_args) or '(cluster defaults)'}  ×{len(names)}  {s(shown, 'dim')}")
+        resuming = [ch.run for ch in plan.chosen if ch.overrides.get("resume")]
+        if resuming:
+            shown = ", ".join(resuming[:5]) + (f", … ({len(resuming)})" if len(resuming) > 5 else "")
+            out.print(f"  {len(resuming)} marked resuming (slurmkit.job().resuming is true): {s(shown, 'dim')}")
     else:
         out.print(f"  nothing to {verb.split()[0]}")
     for reason, names in plan.skipped.items():
@@ -430,6 +430,7 @@ def _summary(project: Project, snap: Snapshot, store: Store) -> dict[str, Any]:
     for st in snap.runs.values():
         if st.failed:
             failed.setdefault(st.cause or "?", []).append(st.run)
+    failed = dict(sorted(failed.items(), key=lambda kv: status_rank(kv[0])))
     active = [st for st in snap.runs.values() if st.active]
     commits = {((st.intent or {}).get("git") or {}).get("commit") for st in active} - {None}
     head = _git_head(project.root) if commits else None

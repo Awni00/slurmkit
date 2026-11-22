@@ -56,7 +56,7 @@ def load_collections(path: str | os.PathLike) -> list[Collection]:
     elif hasattr(module, "COLLECTION"):
         found = [module.COLLECTION]
     else:
-        raise DefinitionError(f"{path} defines neither COLLECTION nor COLLECTIONS.")
+        found = _module_collections(module, path)
     names: set[str] = set()
     for item in found:
         if not isinstance(item, Collection):
@@ -66,6 +66,22 @@ def load_collections(path: str | os.PathLike) -> list[Collection]:
         names.add(item.name)
         item.source = str(path)
     return found
+
+
+def _module_collections(module, path: Path) -> list[Collection]:
+    """Without COLLECTION or COLLECTIONS, the one Collection bound at module level."""
+    by_id: dict[int, tuple[str, Collection]] = {}
+    for var, value in vars(module).items():
+        if isinstance(value, Collection) and not var.startswith("_"):
+            by_id.setdefault(id(value), (var, value))
+    if len(by_id) == 1:
+        return [next(iter(by_id.values()))[1]]
+    if not by_id:
+        raise DefinitionError(f"{path} defines no collection: assign a slurmkit.Collection at module level "
+                              "(or list several in COLLECTIONS).")
+    names = ", ".join(var for var, _ in by_id.values())
+    raise DefinitionError(f"{path} has several Collection variables ({names}); "
+                          f"list the ones to use in COLLECTIONS = [...].")
 
 
 def load_collection(path: str | os.PathLike, name: str | None = None) -> Collection:

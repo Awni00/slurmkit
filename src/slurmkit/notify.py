@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import time
@@ -44,7 +45,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 from . import facts
 from ._version import __version__
-from .fold import Snapshot
+from .fold import Snapshot, status_rank
 from .project import ConfigError, Project
 from .store import _Base as FactStore
 
@@ -293,7 +294,8 @@ def final_event(snapshot: Snapshot, store: FactStore | None = None) -> dict[str,
     ok = counts.get("ok", 0)
     bad = [st for st in submitted if not st.ok]
     subject = f"slurmkit: {c.name} finished, " + (f"all {ok} ok" if not bad else f"{ok} ok, {len(bad)} not ok")
-    lines = ["  ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: (kv[0] != "ok", kv[0])))]
+    counts = dict(sorted(counts.items(), key=lambda kv: status_rank(kv[0])))
+    lines = ["  ".join(f"{k} {v}" for k, v in counts.items())]
     if bad:
         lines.append("")
         for st in bad[:15]:
@@ -302,7 +304,7 @@ def final_event(snapshot: Snapshot, store: FactStore | None = None) -> dict[str,
             lines.append(f"{st.run}: {what}{code}, attempt {st.attempt}, job {st.job_id}")
         if len(bad) > 15:
             lines.append(f"... and {len(bad) - 15} more")
-        causes = sorted({st.cause for st in bad if st.cause})
+        causes = sorted({st.cause for st in bad if st.cause}, key=status_rank)
         if causes:
             lines.append("")
             lines.append(f"Resubmit: slurmkit resubmit {c.name} --cause {','.join(causes)}")
@@ -354,6 +356,24 @@ def _tail(path: str | None, lines: int = 30) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def describe_status(status: str) -> str:
+    """``exit 3``; ``exit 137: killed by SIGKILL, often out of memory``; ``setup failed``."""
+    if status == "setup":
+        return "setup failed"
+    try:
+        code = int(status)
+    except ValueError:
+        return f"exit {status}"
+    if 128 < code < 128 + 65:
+        try:
+            name = signal.Signals(code - 128).name
+        except ValueError:
+            name = f"signal {code - 128}"
+        hint = ", often out of memory" if name == "SIGKILL" else ""
+        return f"exit {code}: killed by {name}{hint}"
+    return f"exit {code}"
+
+
 def send_job_failed(
     project: Project | None,
     store: FactStore,
@@ -382,7 +402,7 @@ def send_job_failed(
             break
     else:
         return "suppressed", None
-    what = "setup failed" if status == "setup" else f"exit {status}"
+    what = describe_status(status)
     tail = _tail(log)
     event = {
         "event": "job_failed",
@@ -392,7 +412,7 @@ def send_job_failed(
         "restart": restart,
         "status": status,
         "job_id": job_id,
-        "subject": f"slurmkit: {collection}/{run} failed ({what}, attempt {attempt})",
+        "subject": f"slurmkit: {collection}/{run} failed ({what}; attempt {attempt})",
         "text": (f"node {host}  job {job_id}  log {log}\n\n" if host or job_id else "") + tail,
         "log": log,
         "host": host or _host(),

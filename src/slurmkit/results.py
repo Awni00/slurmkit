@@ -99,6 +99,7 @@ def rows(project: Project, snapshot: Snapshot, *, now: float | None = None, metr
 
 
 def _columns(table: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Every key, first seen first, with all ``param.*`` before all ``metric.*`` (runs differ in both)."""
     cols: list[str] = []
     seen: set[str] = set()
     for row in table:
@@ -106,7 +107,8 @@ def _columns(table: Iterable[Mapping[str, Any]]) -> list[str]:
             if k not in seen:
                 seen.add(k)
                 cols.append(k)
-    return cols
+    group = lambda k: 2 if k.startswith("metric.") else 1 if k.startswith("param.") else 0  # noqa: E731
+    return sorted(cols, key=group)
 
 
 def to_csv(table: list[Mapping[str, Any]], delimiter: str = ",") -> str:
@@ -140,7 +142,8 @@ class Results:
             import pandas as pd
         except ImportError:  # pragma: no cover - depends on the environment
             raise ImportError("Results.frame() needs pandas: pip install pandas (or slurmkit[pandas]).") from None
-        return pd.DataFrame(self.rows(metrics=metrics)).set_index("run")
+        table = self.rows(metrics=metrics)
+        return pd.DataFrame(table, columns=_columns(table)).set_index("run")
 
 
 def load(target: str, *, project: Project | None = None, backend: Backend | None | str = "auto", write: bool = True) -> Results:

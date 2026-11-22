@@ -24,6 +24,7 @@ __all__ = [
     "Recovery",
     "RunState",
     "Snapshot",
+    "STATUS_ORDER",
     "fold",
     "index_facts",
     "jobs_to_query",
@@ -31,6 +32,12 @@ __all__ = [
 
 RECOVERY_DELAY = 600.0  # seconds before an unbound submission group is recovered
 CAUSES = ("ok", "no_result", "error", "setup", "timeout", "oom", "preempted", "node_fail", "cancelled")
+# The order statuses (active phases, then causes) are listed in everywhere: status, final summaries.
+STATUS_ORDER = ("ok", "running", "finishing", "pending", "submitting", "new", "unknown") + CAUSES[1:]
+
+
+def status_rank(status: str | None) -> int:
+    return STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER)
 _CAUSE_BY_STATE = {
     "COMPLETED": "ok",
     "FAILED": "error",

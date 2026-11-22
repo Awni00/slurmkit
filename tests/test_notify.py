@@ -174,3 +174,26 @@ def test_no_routes_means_no_claims(tmp_path):
     store = MemoryStore()
     assert notify.send_job_failed(p, store, collection="c", run="r", attempt=1, restart=0, status="1", token="t")[0] == "no routes"
     assert store.names() == []
+
+
+@pytest.mark.parametrize("status, text", [
+    ("3", "exit 3"),
+    ("setup", "setup failed"),
+    ("137", "exit 137: killed by SIGKILL, often out of memory"),
+    ("143", "exit 143: killed by SIGTERM"),
+    ("255", "exit 255"),
+])
+def test_describe_status(status, text):
+    assert notify.describe_status(status) == text
+
+
+def test_final_lists_causes_in_the_status_order():
+    from slurmkit.fold import STATUS_ORDER
+    causes = ["cancelled", "timeout", "error", "no_result", "oom"]
+    snap = snapshot([RunState(f"r{i}", phase="final", attempt=1, job_id=f"1_{i}", cause=c) for i, c in enumerate(causes)]
+                    + [RunState("ok", phase="final", attempt=1, job_id="1_9", cause="ok")])
+    event = notify.final_event(snap)
+    expected = sorted(causes, key=STATUS_ORDER.index)
+    assert list(event["counts"]) == ["ok"] + expected
+    assert event["text"].splitlines()[0] == "ok 1  " + "  ".join(f"{c} 1" for c in expected)
+    assert event["text"].rstrip().endswith("--cause " + ",".join(expected))

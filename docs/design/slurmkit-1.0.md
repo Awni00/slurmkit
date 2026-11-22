@@ -63,6 +63,7 @@ COLLECTION = Collection(
 )
 ```
 
+- A definition file names its collection `COLLECTION`, or lists several in `COLLECTIONS`. A file with neither may define one `Collection` under any module-level name; with several such variables it must list them in `COLLECTIONS`.
 - Collection names and run ids: `[A-Za-z0-9._+=-]`, at most 120 characters. Run ids are unique within the collection.
 - **Command rendering.** A list command gets one argument per param, in definition order. `flags=` on the collection picks the style:
   - `"kebab"` (default): `--batch-size 64` (underscores become dashes), `True` → `--use-amp`, a list → `--layers 2 4`, `False` and `None` → omitted.
@@ -336,6 +337,36 @@ After the folds, `plan_new` chose nothing. It listed the completed runs and poin
 
 One problem outside slurmkit came up: a definitions file named `collections.py` in the working directory shadowed the standard library module, so `python3` failed while starting. Files are now named `sweeps.py`, and `doctor` or the loader should warn about such names.
 
+### Run 5: commands and notifications (2026-11-20)
+
+Run 5 used only the command line (code at `3645b87`), in a fresh project made by `slurmkit init`. The project had one `command` notification route. The route wrote each message to a file, together with the sending node and its HTTP status from `hooks.slack.com`. The sweep was one collection of 16 runs, and the check used 10 submissions:
+- `doctor --job`;
+- `submit`: 3 arrays and a finalizer;
+- `resubmit`: 3 arrays and a finalizer.
+
+A helper cancelled one task and requeued another 20 s after each started. Each row was checked against `sacct`, the logs, the results folders and the message files.
+
+| Case | Round 1 | Round 2 (`resubmit --cause timeout,oom,error,no_result`) |
+|---|---|---|
+| `doctor --job` | All checks ok, with the limits read from `scontrol`. The test job completed on a compute node in 5 s | |
+| 9 grid runs | COMPLETED; ok; metrics in `results` | |
+| `fail_a`, `fail_b`: exit 3 | FAILED 3:0; error; one `job_failed` message each, with the log tail | Attempt 2: error again; a new message each |
+| `nodone` | COMPLETED; no_result; no message (exit 0) | Attempt 2: no_result again |
+| `oom`: 900 MB under a 500M limit | OUT_OF_MEMORY 0:125; oom, exit 137. A `job_failed` message was sent ("exit 137"). `logs` shows SLURM's "oom_kill event" line | The retry rule gave `--mem=1500M`: COMPLETED; ok |
+| `cancel_me`: `scancel` | TERM forwarded; checkpoint after 34 s; cancelled; no message | Not resubmitted |
+| `requeue_me`: `scontrol requeue` | r0 checkpoint; r1 `resuming`; ok, restart 1; no message | |
+| `slow`: 1-minute limit | TERM at 77 s; checkpoint; timeout; no message | The retry rule gave `--time=00:03:00`. Attempt 2 started with `resuming` set and finished; ok |
+| Finalizer | Waited for all 3 arrays, including the requeued task's rerun, and ran 1 s after the last task ended. It sent one summary: "10 ok, 6 not ok", the 6 failed runs and the resubmit command | A second summary for the new attempts: "12 ok, 4 not ok" |
+
+The compute nodes reached Slack (HTTP 302 from every sending node). A real Slack webhook was not used. `status`, `show`, `logs` and `results` (CSV) agreed with `sacct` for every run. `--cause` accepts a comma list and a space list.
+
+Small issues found, all fixed after the run (2026-11-22):
+1. A definition file that assigned its collection to a name other than `COLLECTION` failed with "defines neither COLLECTION nor COLLECTIONS". **Fix:** without either name, the file's one module-level `Collection` is used. With several, the error names the variables and asks for `COLLECTIONS` (section 4).
+2. `resubmit --dry-run` did not say which runs will resume. **Fix:** plans print "N marked resuming: …".
+3. The `job_failed` message for an OOM said only "exit 137". **Fix:** a status above 128 reads as its signal, e.g. "exit 137: killed by SIGKILL, often out of memory". The wrapper cannot see the cause itself.
+4. The results CSV put a param that only a later run has (`param.alloc_mb`) after the metric columns. **Fix:** columns are base fields, then every `param.*`, then every `metric.*`, in the CSV, the JSON and `frame()`.
+5. Failure causes were listed in different orders in `status` and in the final summary. **Fix:** both use one order, `fold.STATUS_ORDER`.
+
 ## 13. Risks and open questions
 
 - **Submission limits.** Misha allows 200 submissions per user per hour. Upstream Slurm's throttle counts an array once, and YCRC's plugin is probably the same (section 12). If it counted tasks, incremental `submit` would still finish a large sweep, slowly.
@@ -362,6 +393,6 @@ One problem outside slurmkit came up: a definitions file named `collections.py` 
 1. **Core:** `define`, `store`, `fold`, fake backend. `fold` tested with generated interleavings of claims, crashes and scheduler states; `store` with real processes racing on one folder.
 2. **Submission:** rerunnable `submit`, recovery, the wrapper, the local backend and `slurmkit run`; end-to-end tests on the fake SLURM.
 3. **Commands and notifications:** `status`, `show`, `logs`, `results`, `cancel`, `resubmit`, the finalizer, routes; then `doctor` from the probe scripts.
-4. **Misha check:** a 20-task CPU sweep exercising timeout → resume, OOM → more memory, cancel, requeue, the finalizer and a test Slack webhook; results checked against `sacct`.
+4. **Misha check:** a 20-task CPU sweep exercising timeout → resume, OOM → more memory, cancel, requeue, the finalizer and a test Slack webhook; results checked against `sacct`. Done as run 5 (section 12), except for a real Slack webhook.
 5. **Pilot:** port one `transformer-theories-survey-eval` sweep.
 6. **Release:** docs, agent skill, showcase site, `v1.0.0`.

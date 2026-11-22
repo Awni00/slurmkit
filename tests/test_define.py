@@ -176,10 +176,21 @@ def test_load_several_collections(tmp_path):
 def test_load_errors(tmp_path):
     f = tmp_path / "c.py"
     f.write_text("X = 1\n")
-    with pytest.raises(DefinitionError, match="neither COLLECTION"):
+    with pytest.raises(DefinitionError, match="defines no collection"):
         load_collection(f)
     f.write_text("raise RuntimeError('boom')\n")
     with pytest.raises(DefinitionError, match="boom"):
         load_collection(f)
     with pytest.raises(DefinitionError, match="No collection file"):
         load_collection(tmp_path / "missing.py")
+
+
+def test_load_a_single_module_level_collection(tmp_path):
+    f = tmp_path / "c.py"
+    body = "from slurmkit import Collection, Run\n" \
+           "sweep = Collection(name='s', command=['true'], runs=[Run('a', {})])\n"
+    f.write_text(body + "alias = sweep\n_private = Collection(name='p', command=['true'], runs=[Run('a', {})])\n")
+    assert load_collection(f).name == "s"  # one object (two names); underscore names ignored
+    f.write_text(body + "other = Collection(name='o', command=['true'], runs=[Run('a', {})])\n")
+    with pytest.raises(DefinitionError, match=r"several Collection variables \(sweep, other\); list .* COLLECTIONS"):
+        load_collection(f)

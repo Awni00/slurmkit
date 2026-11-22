@@ -127,6 +127,8 @@ def test_plan_submit_status_show_results_logs_resubmit(proj, backend, capsys):
     code, out, _ = run(capsys, "results", "demo")
     header, *body = out.strip().splitlines()
     assert "param.mode" in header and "metric.acc" in header and len(body) == 3
+    cols = header.split(",")  # params first, even one only run c has, then metrics
+    assert cols.index("param.sleep") < cols.index("metric.acc")
     assert cli.main(["results", "demo", "-o", "out/runs.json"]) == 0
     saved = json.loads((proj / "out" / "runs.json").read_text())
     assert saved[0]["metric.acc"] == pytest.approx(0.6) and "metric.acc" not in saved[1]  # b failed: no metrics
@@ -139,6 +141,8 @@ def test_plan_submit_status_show_results_logs_resubmit(proj, backend, capsys):
     # Nothing new to submit.
     code, out, _ = run(capsys, "submit", "exp/collection.py")
     assert "nothing to submit" in out and "failed (error); use resubmit" in out
+    code, out, _ = run(capsys, "resubmit", "demo", "--failed", "--resume", "--dry-run")
+    assert code == 0 and "would resubmit 1" in out and "1 marked resuming" in out and "b" in out.splitlines()[-1]
 
     code, data, _ = jrun(capsys, "resubmit", "demo", "--cause", "error", "--set", "time=00:10:00")
     assert [(s["run"], s["attempt"], s["overrides"]) for s in data["submit"]] == [("b", 2, {"mem": "x2", "time": "00:10:00"})]
@@ -194,7 +198,7 @@ def test_job_failed_from_the_wrapper_and_final_from_the_finalizer(proj, backend,
     assert data[0]["finalizer"] is not None
     backend.wait(60)
     text = out.read_text()
-    assert text.count("slurmkit: demo/b failed (exit 3, attempt 1)") == 1 and "boom" in text  # sent by the job, with the log tail
+    assert text.count("slurmkit: demo/b failed (exit 3; attempt 1)") == 1 and "boom" in text  # sent by the job, with the log tail
     # The finalizer job ran its command (here it cannot ask the in-process scheduler, so it reports and exits).
     final_out = list((proj / ".slurmkit" / "logs" / "demo" / "_sbatch").glob("final-*.out"))
     assert final_out and "slurmkit finalizer demo:" in final_out[0].read_text()
