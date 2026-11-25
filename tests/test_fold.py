@@ -215,6 +215,27 @@ def test_void_attempts_are_skipped_and_numbering_continues():
     arr = w.submit(["a"], token="tok00002", n=2)
     s = w.snap()
     assert s.runs["a"].attempt == 2 and s.runs["a"].attempts == 2 and s.runs["a"].job_id == f"{arr}_0"
+    assert s.runs["a"].tries == 1  # the voided attempt does not count
+
+
+def test_refused_submissions_do_not_use_up_max_attempts(tmp_path):
+    from slurmkit.project import Project
+    from slurmkit.store import Store
+    from slurmkit.submit import plan_new, submit
+
+    (tmp_path / ".slurmkit").mkdir()
+    project = Project.at(tmp_path)
+    c = Collection(name="c", command=["true"], runs=[Run("a")], max_attempts=2)
+    sched, store = FakeScheduler(), Store(project.collection_state("c"))
+    sched.submit_limit = 0  # every sbatch is refused: the group is voided
+    for _ in range(3):
+        report = submit(plan_new(refresh(c, store, sched)), project, sched)
+        assert report.stopped
+    st = refresh(c, store, sched).runs["a"]
+    assert st.attempts == 3 and st.tries == 0
+    sched.submit_limit = None
+    plan = plan_new(refresh(c, store, sched))
+    assert [ch.run for ch in plan.chosen] == ["a"] and not plan.skipped.get("at max_attempts")
 
 
 def test_changed_definition_and_orphans():

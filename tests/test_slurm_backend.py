@@ -7,7 +7,7 @@ import textwrap
 import pytest
 
 from slurmkit.backend.base import BackendError, SubmitLimitError, SubmitRejected
-from slurmkit.backend.slurm import SlurmBackend, parse_sacct, parse_squeue
+from slurmkit.backend.slurm import SlurmBackend, classify_sbatch_error, expand_array_id, parse_sacct, parse_squeue
 
 SACCT = textwrap.dedent(
     """\
@@ -84,3 +84,46 @@ def test_errors_become_backend_errors(fake_path):
     fake_path("squeue", 'echo "slurm_load_jobs error: Socket timed out" >&2; exit 1\n')
     with pytest.raises(BackendError, match="Socket timed out"):
         SlurmBackend(user="me").query(["1_0"])
+
+
+@pytest.mark.parametrize("row, ids", [
+    ("123_[1-3%2]", ["123_1", "123_2", "123_3"]),
+    ("123_[4,6-7]", ["123_4", "123_6", "123_7"]),
+    ("123_[0-6:3]", ["123_0", "123_3", "123_6"]),
+    ("123_5", ["123_5"]),
+    ("123", ["123"]),
+])
+def test_expand_array_id(row, ids):
+    assert expand_array_id(row) == ids
+
+
+def test_never_started_tasks_of_a_cancelled_array_get_records(fake_path, tmp_path):
+    # sacct prints the never-started tasks of an array as one row; the query asks for the array too.
+    fake_path("squeue", "true\n")
+    fake_path("sacct", 'echo "$@" > "$(dirname "$0")/args"\n'
+                       'echo "123_0|COMPLETED|0:0|2026-11-20T10:00:00|2026-11-20T10:01:00|0"\n'
+                       'echo "123_[1-9%2]|CANCELLED by 1000|0:0|None|2026-11-20T10:02:00|0"\n')
+    ids = [f"123_{i}" for i in range(10)]
+    recs = SlurmBackend(user="me").query(ids, history=ids)
+    assert sorted(recs) == sorted(ids)
+    assert recs["123_4"].state == "CANCELLED" and recs["123_4"].final and recs["123_4"].start is None
+    asked = (tmp_path / "bin" / "args").read_text().split()
+    assert asked[asked.index("-j") + 1].split(",")[:2] == ["123", "123_0"]
+
+
+@pytest.mark.parametrize("message, kind", [
+    ("sbatch: error: Batch job submission failed: Socket timed out on send/recv operation", BackendError),
+    ("sbatch: error: Batch job submission failed: Zero Bytes were transmitted or received", BackendError),
+    ("sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)", BackendError),
+    ("sbatch: error: Reached jobs per hour limit", SubmitLimitError),
+    ("sbatch: error: QOSMaxSubmitJobPerUserLimit", SubmitLimitError),
+    ("sbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", SubmitRejected),
+    ("sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified", SubmitRejected),
+])
+def test_sbatch_errors_are_classified(message, kind):
+    err = classify_sbatch_error(message, 1)
+    assert type(err) is kind
+    if kind is BackendError:
+        assert "may exist" in str(err)
+    if "policy" in message:
+        assert "queued jobs" in str(err)

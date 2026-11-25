@@ -279,7 +279,11 @@ def final_epoch(snapshot: Snapshot) -> str | None:
 
 
 def finished(snapshot: Snapshot) -> bool:
-    """No run is still being submitted, queued or running, and at least one was submitted."""
+    """The scheduler answered, at least one run was submitted, and none is still being submitted,
+    queued or running. Without the scheduler's answer, runs it was not asked about fold to
+    ``unknown``, which says nothing about whether they ended."""
+    if not snapshot.scheduler_ok:
+        return False
     submitted = [st for st in snapshot.runs.values() if st.attempt is not None]
     return bool(submitted) and not any(st.active for st in submitted)
 

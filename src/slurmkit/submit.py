@@ -51,7 +51,8 @@ class Plan:
 
 
 def _at_max(collection: Collection, st: RunState) -> bool:
-    return collection.max_attempts is not None and st.attempts >= collection.max_attempts
+    """Voided attempts (refused by sbatch, or never submitted) do not count."""
+    return collection.max_attempts is not None and st.tries >= collection.max_attempts
 
 
 def _select(snapshot: Snapshot, runs: Iterable[str] | None) -> list[RunState]:

@@ -321,7 +321,8 @@ class Collection:
         metrics: file in the results folder with metrics to collect (optional).
         flags: how list commands render params: ``kebab`` (default), ``as_is`` or ``hydra``.
         retry: default overrides for ``resubmit --cause``, e.g. ``{"timeout": {"resume": True}}``.
-        max_attempts: stop resubmitting a run after this many attempts.
+        max_attempts: stop resubmitting a run after this many attempts (attempts voided before
+            reaching the scheduler, e.g. refused by sbatch, do not count).
         max_parallel: at most this many tasks of one array run at once.
         signal_before_end: e.g. ``"10m"``: send USR1 to the command this long before the time limit.
     """

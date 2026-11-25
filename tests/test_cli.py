@@ -283,3 +283,49 @@ def test_load_gives_a_frame(proj, backend):
 
     df = slurmkit.load("demo", backend=backend).frame()
     assert list(df.index) == ["a", "b", "c"] and df.loc["a", "metric.acc"] == pytest.approx(0.6) and df.loc["b", "status"] == "error"
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    from slurmkit.backend.fake import FakeScheduler
+    be = FakeScheduler()
+    monkeypatch.setattr(cli, "make_backend", lambda: be)
+    return be
+
+
+def _message_route(proj, extra=""):
+    out = proj / "messages.txt"
+    cfg = proj / ".slurmkit" / "config.toml"
+    cfg.write_text(cfg.read_text() + extra + f'\n[[notify.routes]]\ntype = "command"\ncommand = "cat >> {out}"\n')
+    return out
+
+
+def test_no_final_summary_while_the_scheduler_does_not_answer_login_mode(proj, fake, capsys):
+    out = _message_route(proj, '\n[notify]\nfrom = "login"\n')
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    for j in fake.pending_tasks():
+        fake.start(j)
+    fake.fail_queries = True  # runs are running, but squeue/sacct fail: they fold to unknown
+    cli.main(["status", "demo"])
+    assert not out.exists() or "finished" not in out.read_text()
+    fake.fail_queries = False
+    for j in fake.running_tasks():
+        fake.finish(j)
+    cli.main(["status", "demo"])
+    assert out.read_text().count("demo finished") == 1  # the real summary, once
+
+
+def test_finalizer_waits_when_the_scheduler_does_not_answer(proj, fake, capsys):
+    out = _message_route(proj)
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    finals = {a for a, arr in fake.arrays.items() if arr.job_name.endswith(".final")}
+    for j in fake.pending_tasks():
+        if j.split("_")[0] not in finals:
+            fake.start(j)
+    fake.fail_queries = True
+    project = Project.at(proj)
+    c = resolve(project, "demo")[0]
+    snap = refresh(c, Store(project.collection_state("demo")), fake)
+    fake.fail_queries = False  # the finalizer itself can still look up and submit
+    report = run_finalizer(project, snap, fake)
+    assert report.startswith("the scheduler did not answer;") and not out.exists()

@@ -67,6 +67,7 @@ class RunState:
     phase: str = "new"  # new | submitting | pending | running | finishing | final | unknown
     attempt: int | None = None  # latest attempt that is not void
     attempts: int = 0  # highest attempt number ever claimed (void or not)
+    tries: int = 0  # claimed attempts that were not voided (they were, or may have been, submitted)
     job_id: str | None = None
     restart: int = 0
     state: str | None = None  # scheduler state, normalised
@@ -192,6 +193,19 @@ def index_facts(view: FactView) -> FactIndex:
 # --------------------------------------------------------------------------- the fold
 
 
+def _voided(index: FactIndex, run: str, n: int) -> bool:
+    """Attempt ``n`` was voided: its group was voided, or its group's manifest left it out."""
+    intent = index.intent(run, n)
+    token, group = intent.get("token"), intent.get("group")
+    if not isinstance(token, str) or not isinstance(group, int):
+        return False
+    bind = index.bind(token, group)
+    if bind is not None and bind.get("void"):
+        return True
+    manifest = index.manifest(token, group)
+    return manifest is not None and f"{run}~a{n}" not in (manifest.get("tasks") or [])
+
+
 def _resolve(index: FactIndex, run: str, n: int, now: float, delay: float, recovery: dict, warnings: list) -> tuple[str, str | None]:
     """Binding of one attempt: ("void"|"bound"|"submitting"|"broken", job id)."""
     intent = index.intent(run, n)
@@ -283,6 +297,7 @@ def fold(
         attempts = index.attempts.get(run_id, {})
         claimed = [n for n, a in attempts.items() if a.has_intent]
         st.attempts = max(claimed, default=0)
+        st.tries = sum(1 for n in claimed if not _voided(index, run_id, n))
         for n in sorted(claimed, reverse=True):
             kind, job_id = _resolve(index, run_id, n, now, delay, recovery, warnings)
             if kind == "void":

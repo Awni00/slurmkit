@@ -106,14 +106,21 @@ def run_finalizer(project: Project, snapshot: Snapshot, backend: Backend | None)
         result, outcome = notify.send_final(project, snapshot, store)
         return f"final summary: {result}" + (f" {outcome}" if outcome else "")
     active = [st for st in snapshot.runs.values() if st.attempt is not None and st.active]
+    if not snapshot.scheduler_ok:
+        return _again(project, snapshot, backend, [], "the scheduler did not answer")
+    return _again(project, snapshot, backend, active, f"{len(active)} runs still active")
+
+
+def _again(project: Project, snapshot: Snapshot, backend: Backend | None, active: list, why: str) -> str:
+    """Leave the summary to a later finalizer: one waiting on ``active``, or one in 10 minutes."""
     if backend is None:
-        return f"{len(active)} runs still active; no scheduler to resubmit the finalizer"
+        return f"{why}; no scheduler to resubmit the finalizer"
     me = os.environ.get("SLURM_ARRAY_JOB_ID") or os.environ.get("SLURM_JOB_ID")
     try:
         if _other_finalizer_pending(snapshot.collection, backend, me):
-            return f"{len(active)} runs still active; another finalizer is waiting"
+            return f"{why}; another finalizer is waiting"
         ids = [st.job_id for st in active if st.job_id]
         job = submit_finalizer(project, snapshot.collection, backend, ids, begin_later=any(st.job_id is None for st in active))
     except BackendError as exc:
-        return f"{len(active)} runs still active; could not submit a new finalizer: {exc}"
-    return f"{len(active)} runs still active; submitted finalizer {job}"
+        return f"{why}; could not submit a new finalizer: {exc}"
+    return f"{why}; submitted finalizer {job}"
