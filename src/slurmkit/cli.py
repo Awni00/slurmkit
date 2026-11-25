@@ -16,13 +16,13 @@ from . import facts, notify
 from ._version import __version__
 from .backend import default_backend
 from .backend.base import Backend, BackendError
-from .define import OVERRIDE_KEYS, Collection, DefinitionError
-from .finalizer import run_finalizer, submit_finalizer, wanted as finalizer_wanted
-from .fold import RunState, Snapshot, status_rank
+from .define import RESOURCE_FIELDS, Collection, DefinitionError
+from .finalizer import run_finalizer
+from .fold import RunState, Snapshot, status_matches, status_rank
 from .project import CONFIG_DIR, CONFIG_FILE, ConfigError, Project, find_root
 from .results import read_metrics, rows as result_rows, runtime, to_csv, to_json
 from .store import Store, StoreError
-from .submit import Plan, SubmitReport, done_checker, plan_new, plan_resubmit, submit
+from .submit import Plan, SubmitReport, effective_resources, plan_new, plan_runs, select, submit
 from .tracker import refresh
 from .ui import Style, duration, table
 from .workspace import collection_names, relative_source, resolve
@@ -67,26 +67,17 @@ def _project() -> Project:
 def _fold(project: Project, collection: Collection, out: Out | None, *, write: bool = True) -> tuple[Snapshot, Store]:
     backend = make_backend()
     store = Store(project.collection_state(collection.name))
-    snap = refresh(collection, store, backend, done_exists=done_checker(project, collection), write=write and backend is not None)
+    snap = refresh(collection, store, backend, write=write and backend is not None)
     if backend is None:
         snap.warnings.append("SLURM commands not found here; showing recorded state only")
-    elif write and notify.mode(project) == "login":
-        snap.warnings.extend(notify.send_due(project, snap, store))
     if out is not None:
         for w in snap.warnings:
             out.warn(f"{collection.name}: {w}")
     return snap, store
 
 
-def _status_of(st: RunState) -> str:
-    return st.cause if st.phase == "final" else st.phase
-
-
 def _counts(snap: Snapshot) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for st in snap.runs.values():
-        counts[_status_of(st)] = counts.get(_status_of(st), 0) + 1
-    return dict(sorted(counts.items(), key=lambda kv: status_rank(kv[0])))
+    return snap.counts()
 
 
 def _counts_text(counts: dict[str, int], style: Style) -> str:
@@ -149,23 +140,14 @@ _CONFIG_TEMPLATE = """\
 # max_array_size = 1000             # the cluster's limit on tasks per array
 # finalizer = {{ partition = "day" }} # where the job that sends the final summary runs
 
-# Notifications. Personal routes (webhook URLs are secrets) belong in
-# ~/.config/slurmkit/config.toml; routes here add to those.
+# Notifications: each submission's summary, sent when its jobs end. Personal routes (webhook
+# URLs are secrets) belong in ~/.config/slurmkit/config.toml; routes here add to those.
 # [[notify.routes]]
 # type = "slack"                    # slack | discord | webhook | command
 # url_env = "SLACK_WEBHOOK_URL"     # or url = "https://hooks.slack.com/services/..."
-# events = ["final", "job_failed"]
 """
 
 _GITIGNORE = "state/\nlogs/\nscripts/\ntmp/\n"
-
-
-def _ask(prompt: str, default: str | None, interactive: bool) -> str | None:
-    if not interactive:
-        return default
-    shown = f" [{default}]" if default else ""
-    answer = input(f"{prompt}{shown}: ").strip()
-    return answer or default
 
 
 def _toml_value(value: str) -> str:
@@ -177,11 +159,7 @@ def cmd_init(args: argparse.Namespace, out: Out) -> int:
     config = root / CONFIG_DIR / CONFIG_FILE
     if config.exists() and not args.force:
         raise CommandError(f"{config} already exists (use --force to overwrite).")
-    interactive = not args.yes and sys.stdin.isatty() and not out.json
-    account = args.account if args.account is not None else _ask("SLURM account (empty: none)", None, interactive)
-    partition = args.partition if args.partition is not None else _ask("Default partition (empty: cluster default)", None, interactive)
-    state_dir = args.state_dir if args.state_dir is not None else _ask("State folder", None, interactive)
-    log_dir = args.log_dir if args.log_dir is not None else _ask("Log folder", None, interactive)
+    account, partition, state_dir, log_dir = args.account, args.partition, args.state_dir, args.log_dir
     defaults = "".join(f"{k} = {_toml_value(v)}\n" for k, v in (("account", account), ("partition", partition)) if v)
     defaults = defaults or '# account = "my-lab"\n# partition = "day"\n'
     paths = "".join(f"{k} = {_toml_value(v)}\n" for k, v in (("state_dir", state_dir), ("log_dir", log_dir)) if v)
@@ -221,7 +199,6 @@ COLLECTION = Collection(
     results="results/{{collection}}/{{run}}",   # SLURMKIT_RESULTS_DIR in the job
     done="final.json",                          # written by slurmkit.job().done(...)
     metrics="metrics.json",                     # written by slurmkit.job().log_metrics(...)
-    retry={{"timeout": {{"time": "x2", "resume": True}}, "oom": {{"mem": "x2"}}}},
     runs=[
         Run(f"lr{{p['lr']:g}}-s{{p['seed']}}", p)
         for p in grid(lr=[1e-3, 1e-2], seed=range(2))
@@ -241,7 +218,7 @@ def cmd_new(args: argparse.Namespace, out: Out) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_NEW_TEMPLATE.format(name=name))
     out.print(f"Wrote {path}")
-    out.print(f"Next: edit it, then slurmkit plan {path}")
+    out.print(f"Next: edit it, then slurmkit submit {path} --dry-run")
     out.emit({"path": str(path), "name": name})
     return 0
 
@@ -260,7 +237,7 @@ def _check_file_name(collection: Collection, out: Out) -> None:
 def _plan_data(plan: Plan, report: SubmitReport) -> dict[str, Any]:
     return {
         "collection": plan.collection.name,
-        "submit": [{"run": c.run, "attempt": c.attempt, "reason": c.reason, "overrides": dict(c.overrides)} for c in plan.chosen],
+        "submit": [{"run": c.run, "attempt": c.attempt, "reason": c.reason, "resume": c.resume} for c in plan.chosen],
         "skipped": {k: v for k, v in plan.skipped.items() if v},
         "changed": plan.changed,
         "groups": [{"sbatch_args": g.sbatch_args, "runs": [c.run for c in g.choices]} for g in report.groups],
@@ -281,7 +258,7 @@ def _print_plan(plan: Plan, report: SubmitReport, out: Out, verb: str) -> None:
             names = [ch.run for ch in g.choices]
             shown = ", ".join(names[:4]) + (f", … ({len(names)})" if len(names) > 4 else "")
             out.print(f"    {' '.join(g.sbatch_args) or '(cluster defaults)'}  ×{len(names)}  {s(shown, 'dim')}")
-        resuming = [ch.run for ch in plan.chosen if ch.overrides.get("resume")]
+        resuming = [ch.run for ch in plan.chosen if ch.resume]
         if resuming:
             shown = ", ".join(resuming[:5]) + (f", … ({len(resuming)})" if len(resuming) > 5 else "")
             out.print(f"  {len(resuming)} marked resuming (slurmkit.job().resuming is true): {s(shown, 'dim')}")
@@ -295,20 +272,6 @@ def _print_plan(plan: Plan, report: SubmitReport, out: Out, verb: str) -> None:
         shown = ", ".join(plan.changed[:5]) + (f", … ({len(plan.changed)})" if len(plan.changed) > 5 else "")
         out.print(s(f"  {len(plan.changed)} changed since their last submission: {shown}", "warn"))
         out.print(s(f"    to rerun them: slurmkit resubmit {c.name} --changed", "dim"))
-
-
-def cmd_plan(args: argparse.Namespace, out: Out) -> int:
-    project = _project()
-    data = []
-    for c in resolve(project, args.target, many=True):
-        _check_file_name(c, out)
-        snap, _ = _fold(project, c, out, write=False)
-        plan = plan_new(snap, runs=_split(args.runs), include_done=args.include_done)
-        report = submit(plan, project, make_backend(), dry_run=True) if plan.chosen else SubmitReport("")
-        _print_plan(plan, report, out, "would submit")
-        data.append(_plan_data(plan, report))
-    out.emit(data)
-    return 0
 
 
 def _do_submit(project: Project, plan: Plan, out: Out, dry_run: bool, verb: str) -> dict[str, Any]:
@@ -327,16 +290,13 @@ def _do_submit(project: Project, plan: Plan, out: Out, dry_run: bool, verb: str)
     data = _plan_data(plan, report)
     data["groups"] = [{"sbatch_args": g.sbatch_args, "runs": [c.run for c in g.choices], "outcome": g.outcome,
                        "array_id": g.array_id, "message": g.message} for g in report.groups]
-    data.update(token=report.token, lost=report.lost, stopped=report.stopped, remaining=report.remaining, finalizer=None)
+    data.update(token=report.token, lost=report.lost, stopped=report.stopped, remaining=report.remaining, finalizer=report.finalizer)
     if report.lost:
         out.warn(f"{len(report.lost)} run(s) were claimed by another submit at the same time: {', '.join(report.lost[:5])}")
-    submitted = [g.array_id for g in report.groups if g.outcome == "submitted"]
-    if submitted and not dry_run and finalizer_wanted(project):
-        try:
-            data["finalizer"] = submit_finalizer(project, plan.collection, backend, submitted)
-            out.print(s(f"  finalizer {data['finalizer']} will send the final summary", "dim"))
-        except BackendError as exc:
-            out.warn(f"could not submit the finalizer ({exc}); `slurmkit notify final {plan.collection.name}` sends the summary by hand")
+    if report.finalizer:
+        out.print(s(f"  finalizer {report.finalizer} will send the summary when these jobs end", "dim"))
+    if report.finalizer_error:
+        out.warn(f"could not submit the finalizer ({report.finalizer_error}); `slurmkit notify final {plan.collection.name}` sends a summary by hand")
     if report.stopped:
         out.print(s(f"  stopped: {report.stopped}", "warn"))
         out.print(f"  {report.remaining} run(s) left; run `slurmkit {verb}` again later to continue.")
@@ -357,7 +317,7 @@ def cmd_submit(args: argparse.Namespace, out: Out) -> int:
     for c in resolve(project, args.target, many=True):
         _check_file_name(c, out)
         snap, _ = _fold(project, c, out, write=not args.dry_run)  # a dry run records nothing
-        plan = plan_new(snap, runs=_split(args.runs), include_done=args.include_done)
+        plan = plan_new(snap, project, runs=_split(args.runs))
         report = submit(plan, project, make_backend(), dry_run=True) if plan.chosen else SubmitReport("")
         _print_plan(plan, report, out, "submit" if not args.dry_run else "would submit")
         if plan.chosen:
@@ -368,30 +328,41 @@ def cmd_submit(args: argparse.Namespace, out: Out) -> int:
     return _exit_code(datas)
 
 
-def _parse_overrides(pairs: Sequence[str] | None, resume: bool) -> dict[str, Any]:
-    overrides: dict[str, Any] = {}
+_INT_FIELDS = ("cpus", "nodes", "ntasks")
+
+
+def _parse_set(pairs: Sequence[str] | None) -> dict[str, Any]:
+    """``--set mem=64G time=08:00:00``: absolute resource values."""
+    changes: dict[str, Any] = {}
     for pair in pairs or ():
         key, sep, value = pair.partition("=")
         if not sep or not key:
             raise CommandError(f"--set expects KEY=VALUE, got {pair!r}")
-        if key not in OVERRIDE_KEYS:
-            raise CommandError(f"--set: unknown key {key!r}; use {', '.join(sorted(OVERRIDE_KEYS))}")
-        overrides[key] = int(value) if value.isdigit() and key in ("cpus", "nodes", "ntasks") else value
-    if resume:
-        overrides["resume"] = True
-    return overrides
+        if key not in RESOURCE_FIELDS - {"extra"}:
+            raise CommandError(f"--set: unknown key {key!r}; use {', '.join(sorted(RESOURCE_FIELDS - {'extra'}))}")
+        if key in ("mem", "time") and value[:1] in ("x", "*") and value[1:2].isdigit():
+            raise CommandError(f"--set {pair}: values are absolute. To scale what each run's last attempt had, "
+                               "use the Python API: c.submit(runs, resources=lambda r: r.resources.scaled(mem=1.5))")
+        if key in _INT_FIELDS:
+            if not value.isdigit():
+                raise CommandError(f"--set {key} expects a whole number, got {value!r}")
+            changes[key] = int(value)
+        else:
+            changes[key] = value
+    return changes
 
 
 def cmd_resubmit(args: argparse.Namespace, out: Out) -> int:
-    causes = _split(args.cause)
-    runs = _split(args.runs)
-    if not (causes or args.failed or args.changed or runs):
-        raise CommandError("Say what to resubmit: --cause timeout,oom | --failed | --changed | --runs a,b")
+    runs, statuses = _split(args.runs), _split(args.status)
+    if not (runs or statuses or args.changed):
+        raise CommandError("Say what to resubmit: --runs a,b | --status timeout,oom (or failed) | --changed; they combine.")
+    changes = _parse_set(args.set)
     project = _project()
     c = resolve(project, args.target)[0]
     snap, _ = _fold(project, c, out, write=not args.dry_run)  # a dry run records nothing
-    plan = plan_resubmit(snap, runs=runs, causes=causes, failed=args.failed, changed=args.changed,
-                         overrides=_parse_overrides(args.set, args.resume))
+    chosen = select(snap, runs=runs, statuses=statuses, changed=args.changed)
+    resources = {r: effective_resources(project, c, r).replace(**changes) for r in chosen}
+    plan = plan_runs(snap, project, chosen, resources=resources, resume=args.resume)
     report = submit(plan, project, make_backend(), dry_run=True) if plan.chosen else SubmitReport("")
     _print_plan(plan, report, out, "resubmit" if not args.dry_run else "would resubmit")
     data = _do_submit(project, plan, out, args.dry_run, "resubmit") if plan.chosen else _plan_data(plan, report)
@@ -429,7 +400,7 @@ def _summary(project: Project, snap: Snapshot, store: Store) -> dict[str, Any]:
     failed: dict[str, list[str]] = {}
     for st in snap.runs.values():
         if st.failed:
-            failed.setdefault(st.cause or "?", []).append(st.run)
+            failed.setdefault(st.status, []).append(st.run)
     failed = dict(sorted(failed.items(), key=lambda kv: status_rank(kv[0])))
     active = [st for st in snap.runs.values() if st.active]
     commits = {((st.intent or {}).get("git") or {}).get("commit") for st in active} - {None}
@@ -483,7 +454,7 @@ def cmd_status(args: argparse.Namespace, out: Out) -> int:
             shown = ", ".join(names[:5]) + (f", … ({len(names)})" if len(names) > 5 else "")
             out.print(f"  {s(cause, cause)}: {shown}")
         if info["failed"]:
-            out.print(s(f"  resubmit: slurmkit resubmit {c.name} --cause {','.join(info['failed'])}", "dim"))
+            out.print(s(f"  resubmit: slurmkit resubmit {c.name} --status {','.join(info['failed'])}", "dim"))
         if info["changed"]:
             out.print(s(f"  {len(info['changed'])} run(s) changed since submission (slurmkit resubmit {c.name} --changed)", "warn"))
         if info["orphans"]:
@@ -512,13 +483,9 @@ def cmd_show(args: argparse.Namespace, out: Out) -> int:
     project = _project()
     c = resolve(project, args.target)[0]
     snap, _ = _fold(project, c, out)
-    wanted = set(_split(args.status) or [])
-    selected = set(_split(args.runs) or [])
+    keep = set(select(snap, runs=_split(args.runs), statuses=_split(args.status)))
     now = time.time()
-    states = [snap.runs[r.id] for r in c.runs if (not wanted or _status_of(snap.runs[r.id]) in wanted or
-                                                  (("failed" in wanted) and snap.runs[r.id].failed) or
-                                                  (("active" in wanted) and snap.runs[r.id].active))
-              and (not selected or r.id in selected)]
+    states = [snap.runs[r.id] for r in c.runs if r.id in keep]
     if out.json:
         keep = {st.run for st in states}
         out.emit([row for row in result_rows(project, snap, now=now) if row["run"] in keep])
@@ -534,7 +501,7 @@ def cmd_show(args: argparse.Namespace, out: Out) -> int:
     s = out.style
     rows = []
     for st in states:
-        status = _status_of(st)
+        status = st.status
         row = [st.run + ("*" if st.changed else ""), s(status, status), _attempt_text(st), st.job_id or "",
                duration(runtime(st, now)), "" if st.exit_code in (None,) else str(st.exit_code)]
         row += [_fmt_metric(c.run(st.run).params.get(k, "")) for k in param_keys]
@@ -591,9 +558,8 @@ def cmd_results(args: argparse.Namespace, out: Out) -> int:
     c = resolve(project, args.target)[0]
     snap, _ = _fold(project, c, None)
     table_rows = result_rows(project, snap, metrics=not args.no_metrics)
-    fmt = "json" if out.json else (args.format or ("json" if args.output and args.output.endswith(".json") else
-                                                     "tsv" if args.output and args.output.endswith(".tsv") else "csv"))
-    text = to_json(table_rows) if fmt == "json" else to_csv(table_rows, "\t" if fmt == "tsv" else ",")
+    fmt = "json" if out.json else (args.format or ("json" if args.output and args.output.endswith(".json") else "csv"))
+    text = to_json(table_rows) if fmt == "json" else to_csv(table_rows)
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(text if text.endswith("\n") else text + "\n")
@@ -607,7 +573,7 @@ def cmd_results(args: argparse.Namespace, out: Out) -> int:
 
 
 def cmd_cancel(args: argparse.Namespace, out: Out) -> int:
-    from .protocol import void_group
+    from .protocol import group_bind, void_group
 
     project = _project()
     c = resolve(project, args.target)[0]
@@ -638,6 +604,15 @@ def cmd_cancel(args: argparse.Namespace, out: Out) -> int:
             continue
         if all(r in selected for r in runs) and void_group(store, token, group, "cancelled by slurmkit cancel"):
             voided.extend(runs)
+            continue
+        bind = group_bind(store, token, group)
+        if bind and bind.get("job") and not bind.get("void"):
+            # The group was bound (sbatch finished) since we looked: cancel its tasks by job id.
+            tasks = (store.read_json(facts.manifest(token, group)) or {}).get("tasks") or []
+            for r in runs:
+                key = f"{r}~a{every[r].attempt}"
+                if r in selected and key in tasks:
+                    jobs.append(f"{bind['job']}_{tasks.index(key)}")
         else:
             kept.extend(r for r in runs if r in selected)
     if jobs:
@@ -657,13 +632,11 @@ def cmd_notify(args: argparse.Namespace, out: Out) -> int:
     if action == "routes":
         project = Project.load() if find_root() else None
         found = notify.routes(project)
-        mode = notify.mode(project)
         if not found:
             out.print(f"No notification routes. Add [[notify.routes]] to {notify.user_config_path()} (personal) or .slurmkit/config.toml.")
         for r in found:
             out.print(f"  {r.describe()}  {out.style('from ' + r.origin, 'dim')}")
-        out.print(out.style(f"notifications are sent from: {mode}", "dim"))
-        out.emit({"mode": mode, "routes": [{"name": r.name, "type": r.type, "events": list(r.events), "origin": r.origin} for r in found]})
+        out.emit({"routes": [{"name": r.name, "type": r.type, "origin": r.origin} for r in found]})
         return 0
     if action == "test":
         project = Project.load() if find_root() else None
@@ -679,27 +652,18 @@ def cmd_notify(args: argparse.Namespace, out: Out) -> int:
             raise CommandError("notify final needs a collection (NAME or PATH)")
         project = _project()
         c = resolve(project, args.target)[0]
-        snap, store = _fold(project, c, out)
-        if args.finalizer:
-            report = run_finalizer(project, snap, make_backend())
+        if args.token:  # the finalizer job
+            report = run_finalizer(project, c, args.token, make_backend())
             print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} slurmkit finalizer {c.name}: {report}")
             return 0
-        result, outcome = notify.send_final(project, snap, store)
-        if result == "not finished":
-            active = sum(1 for st in snap.runs.values() if st.active)
-            out.print(f"{c.name} has not finished: {active} run(s) still active.")
-        else:
-            out.print(f"{c.name}: final summary {result}" + (f" {outcome}" if outcome else ""))
-        out.emit({"result": result, "outcome": outcome})
-        return 0
-    if action == "job-failed":  # called by the job wrapper
-        project = Project.at(args.project) if args.project else None
-        store = Store(args.state)
-        result, outcome = notify.send_job_failed(project, store, collection=args.collection, run=args.run,
-                                                 attempt=args.attempt, restart=args.restart, status=args.status,
-                                                 token=args.token, log=args.log, host=args.host, job_id=args.job)
-        print(f"slurmkit: job_failed notification: {result}" + (f" {outcome}" if outcome else ""))
-        return 0
+        snap, store = _fold(project, c, out)
+        outcome = notify.send_summary(project, snap, store)
+        if not outcome:
+            raise CommandError("No notification routes configured (see `slurmkit notify routes`).")
+        for name, result in outcome.items():
+            out.print(f"  {name}: {out.style(result, 'ok' if result == 'sent' else 'bad')}")
+        out.emit(outcome)
+        return 0 if all(v == "sent" for v in outcome.values()) else 1
     raise CommandError(f"unknown notify action {action!r}")
 
 
@@ -735,11 +699,10 @@ def _parser() -> argparse.ArgumentParser:
 
     sp = add("init", cmd_init, "create .slurmkit/config.toml in this folder")
     sp.add_argument("path", nargs="?", help="project folder (default: here)")
-    sp.add_argument("--account")
-    sp.add_argument("--partition")
-    sp.add_argument("--state-dir")
-    sp.add_argument("--log-dir")
-    sp.add_argument("-y", "--yes", action="store_true", help="do not ask; use the options given")
+    sp.add_argument("--account", help="SLURM account for every job")
+    sp.add_argument("--partition", help="default partition")
+    sp.add_argument("--state-dir", help="where facts live (default .slurmkit/state)")
+    sp.add_argument("--log-dir", help="where logs live (default .slurmkit/logs)")
     sp.add_argument("--force", action="store_true", help="overwrite an existing config")
 
     sp = add("new", cmd_new, "write a starter collection definition")
@@ -747,26 +710,21 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", help="collection name (default: the folder name)")
     sp.add_argument("--force", action="store_true")
 
-    sp = add("plan", cmd_plan, "show what submit would do (writes nothing)")
-    sp.add_argument("target", help="definition file (or collection name)")
-    sp.add_argument("--runs", nargs="+", help="only these runs (comma or space separated)")
-    sp.add_argument("--include-done", action="store_true", help="also runs whose done file exists")
-
     sp = add("submit", cmd_submit, "submit runs that were never submitted; safe to rerun")
     sp.add_argument("target", help="definition file (or collection name)")
-    sp.add_argument("--runs", nargs="+", help="only these runs")
-    sp.add_argument("--include-done", action="store_true", help="also runs whose done file exists")
-    sp.add_argument("--dry-run", action="store_true", help="show the arrays, submit nothing")
+    sp.add_argument("--runs", nargs="+", help="only these runs (comma or space separated)")
+    sp.add_argument("--dry-run", action="store_true", help="show the arrays, submit nothing, record nothing")
 
-    sp = add("resubmit", cmd_resubmit, "submit new attempts of failed, changed or named runs")
+    sp = add("resubmit", cmd_resubmit, "submit new attempts of selected runs (the selectors combine); "
+             "for anything smarter, script it with slurmkit.load(...).submit(...)")
     sp.add_argument("target", help=target_help)
-    sp.add_argument("--cause", nargs="+", help="failure causes: error, timeout, oom, no_result, setup, cancelled, preempted, node_fail")
-    sp.add_argument("--failed", action="store_true", help="every failed run")
-    sp.add_argument("--changed", action="store_true", help="runs whose definition changed")
-    sp.add_argument("--runs", nargs="+", help="these runs (unless active)")
-    sp.add_argument("--set", nargs="+", metavar="KEY=VALUE", help="resource overrides, e.g. mem=x2 time=08:00:00")
-    sp.add_argument("--resume", action="store_true", help="mark the new attempts as resuming")
-    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--runs", nargs="+", help="these runs")
+    sp.add_argument("--status", nargs="+", help="runs with these statuses: timeout, oom, error, no_result, setup, "
+                    "cancelled, preempted, node_fail, ok, or failed (any of them but ok)")
+    sp.add_argument("--changed", action="store_true", help="runs whose definition changed since their last submission")
+    sp.add_argument("--set", nargs="+", metavar="KEY=VALUE", help="resources for the new attempts, e.g. mem=64G time=08:00:00")
+    sp.add_argument("--resume", action="store_true", help="mark the new attempts as resuming (slurmkit.job().resuming)")
+    sp.add_argument("--dry-run", action="store_true", help="show the arrays, submit nothing, record nothing")
 
     sp = add("run", cmd_run, "run one run here, in the foreground, with the job wrapper (records nothing)")
     sp.add_argument("target", help=target_help)
@@ -791,10 +749,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("-n", "--tail", type=int, metavar="N", help="last N lines")
     sp.add_argument("--path", action="store_true", help="print the log's path only")
 
-    sp = add("results", cmd_results, "one row per run (params, status, metrics) as CSV, TSV or JSON")
+    sp = add("results", cmd_results, "one row per run (params, status, metrics) as CSV or JSON")
     sp.add_argument("target", help=target_help)
     sp.add_argument("-o", "--output", help="write to a file (format from its extension)")
-    sp.add_argument("--format", choices=["csv", "tsv", "json"])
+    sp.add_argument("--format", choices=["csv", "json"])
     sp.add_argument("--no-metrics", action="store_true")
 
     sp = add("cancel", cmd_cancel, "cancel queued and running runs")
@@ -802,15 +760,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--runs", nargs="+", help="only these runs")
     sp.add_argument("-y", "--yes", action="store_true")
 
-    sp = add("notify", cmd_notify, "notification routes: list, test, or send a collection's final summary")
-    sp.add_argument("action", choices=["routes", "test", "final", "job-failed"])
+    sp = add("notify", cmd_notify, "notification routes: list, test, or send a collection's summary now")
+    sp.add_argument("action", choices=["routes", "test", "final"])
     sp.add_argument("target", nargs="?", help="for final: " + target_help)
     sp.add_argument("--route", help="for test: only this route")
-    sp.add_argument("--finalizer", action="store_true", help=argparse.SUPPRESS)
-    for name in ("--state", "--project", "--collection", "--run", "--status", "--token", "--log", "--host", "--job"):
-        sp.add_argument(name, help=argparse.SUPPRESS)
-    sp.add_argument("--attempt", type=int, help=argparse.SUPPRESS)
-    sp.add_argument("--restart", type=int, default=0, help=argparse.SUPPRESS)
+    sp.add_argument("--token", help=argparse.SUPPRESS)  # the finalizer: its submission
 
     sp = add("doctor", cmd_doctor, "check this cluster and project against slurmkit's assumptions")
     sp.add_argument("--job", action="store_true", help="also submit a small test job and check what it records")

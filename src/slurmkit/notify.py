@@ -1,4 +1,4 @@
-"""Notifications: routes, events and at-most-once sending (design, section 7).
+"""Notifications: one summary per submission, sent when its jobs have ended (design, section 7).
 
 Routes are ``[[notify.routes]]`` tables in the user's config (``~/.config/slurmkit/config.toml``,
 never in git) and in the project's ``.slurmkit/config.toml``; project routes add to the user's::
@@ -6,21 +6,15 @@ never in git) and in the project's ``.slurmkit/config.toml``; project routes add
     [[notify.routes]]
     type = "slack"                      # slack | discord | webhook | command
     url_env = "SLACK_WEBHOOK_URL"       # or url = "https://hooks.slack.com/..."
-    events = ["final", "job_failed"]    # the default
 
     [[notify.routes]]
     type = "command"                    # message on stdin, details in SLURMKIT_* variables
     command = 'mail -s "$SLURMKIT_SUBJECT" me@example.org'
 
-Events:
-
-- ``final``: every latest attempt of a collection has ended. Sent once per *epoch* (the set of
-  latest attempts' job ids), so a resubmit gets its own ``final``.
-- ``job_failed``: a command returned non-zero (not a kill by SLURM; those are in ``final``).
-  At most :data:`FAILURE_SLOTS` per submission, so one bug failing 1,000 tasks sends 5 messages.
-
-Every send is a claim first (``@notify~<event>~<key>``), so each event is sent at most once,
-then the outcome is published as ``@notify~result~<hash>``.
+The finalizer job of a submission (see :mod:`slurmkit.finalizer`) sends its summary. It claims
+``@notify~final~<token>`` first, so the summary is sent at most once, and publishes the outcome
+as ``@notify~result~<hash>``. Anything more specific (a message per failure, a digest) is a
+script over ``slurmkit.load(...)`` or a ``command`` route.
 """
 
 from __future__ import annotations
@@ -28,7 +22,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import signal
 import socket
 import subprocess
 import time
@@ -50,23 +43,16 @@ from .project import ConfigError, Project
 from .store import _Base as FactStore
 
 __all__ = [
-    "EVENTS",
-    "FAILURE_SLOTS",
     "Route",
-    "final_epoch",
-    "mode",
     "routes",
-    "send_due",
-    "send_final",
-    "send_job_failed",
+    "send_summary",
     "send_test",
     "sent_notifications",
+    "summary_event",
     "user_config_path",
 ]
 
-EVENTS = ("final", "job_failed")
 ROUTE_TYPES = ("slack", "discord", "webhook", "command")
-FAILURE_SLOTS = 5
 _TIMEOUT = 15.0
 
 
@@ -83,17 +69,19 @@ def _user_notify() -> Mapping[str, Any]:
     if not path.is_file():
         return {}
     try:
-        config = _toml.loads(path.read_text())
-    except (OSError, _toml.TOMLDecodeError) as exc:
+        config = _toml.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, _toml.TOMLDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from None
-    return config.get("notify") or {}
+    table = config.get("notify") or {}
+    if not isinstance(table, Mapping):
+        raise ConfigError(f"{path}: notify must be a table ([notify] or [[notify.routes]]).")
+    return table
 
 
 @dataclass(frozen=True)
 class Route:
     name: str
     type: str
-    events: tuple[str, ...]
     url: str | None = None
     url_env: str | None = None
     command: str | None = None
@@ -112,8 +100,12 @@ class Route:
         return value
 
     def describe(self) -> str:
-        where = self.command if self.type == "command" else (f"${self.url_env}" if self.url_env else _redact(self.url or ""))
-        return f"{self.name} ({self.type}: {where}; events: {', '.join(self.events)})"
+        if self.type == "command":  # the command may carry a token: show its program only
+            words = (self.command or "").split()
+            where = (words[0] + (" …" if len(words) > 1 else "")) if words else ""
+        else:
+            where = f"${self.url_env}" if self.url_env else _redact(self.url or "")
+        return f"{self.name} ({self.type}: {where})"
 
 
 def _is_http(url: str) -> bool:
@@ -148,16 +140,12 @@ def _parse_routes(table: Any, origin: str) -> list[Route]:
     for i, r in enumerate(table):
         if not isinstance(r, Mapping):
             raise ConfigError(f"{origin}: notify route {i + 1} must be a table.")
-        unknown = set(r) - {"name", "type", "url", "url_env", "command", "events"}
+        unknown = set(r) - {"name", "type", "url", "url_env", "command"}
         if unknown:
             raise ConfigError(f"{origin}: notify route {i + 1}: unknown key(s) {', '.join(sorted(unknown))}.")
         kind = r.get("type")
         if kind not in ROUTE_TYPES:
             raise ConfigError(f"{origin}: notify route {i + 1}: type must be one of {', '.join(ROUTE_TYPES)}.")
-        events = tuple(r.get("events") or EVENTS)
-        bad = [e for e in events if e not in EVENTS]
-        if bad:
-            raise ConfigError(f"{origin}: notify route {i + 1}: unknown event(s) {', '.join(bad)}; use {', '.join(EVENTS)}.")
         if kind == "command":
             if not r.get("command"):
                 raise ConfigError(f"{origin}: notify route {i + 1}: a command route needs command = \"...\".")
@@ -165,30 +153,26 @@ def _parse_routes(table: Any, origin: str) -> list[Route]:
             raise ConfigError(f"{origin}: notify route {i + 1}: give exactly one of url or url_env.")
         elif r.get("url") and not _is_http(str(r["url"]).strip()):
             raise ConfigError(f"{origin}: notify route {i + 1}: url must start with https:// (and contain no spaces).")
-        out.append(Route(str(r.get("name") or f"{kind}{i + 1}"), kind, events, r.get("url"), r.get("url_env"), r.get("command"), origin))
+        out.append(Route(str(r.get("name") or f"{kind}{i + 1}"), kind, r.get("url"), r.get("url_env"), r.get("command"), origin))
     return out
 
 
-def routes(project: Project | None, event: str | None = None) -> list[Route]:
-    """Routes from the user config, then the project config; only those for ``event`` if given."""
+def routes(project: Project | None) -> list[Route]:
+    """Routes from the user config, then the project config."""
     found = _parse_routes(_user_notify().get("routes"), str(user_config_path()))
     if project is not None:
-        found += _parse_routes((project.notify or {}).get("routes"), str(project.root / ".slurmkit" / "config.toml"))
+        table = project.notify or {}
+        where = str(project.root / ".slurmkit" / "config.toml")
+        if not isinstance(table, Mapping):
+            raise ConfigError(f"{where}: notify must be a table ([notify] or [[notify.routes]]).")
+        found += _parse_routes(table.get("routes"), where)
     names: dict[str, int] = {}
     unique = []
     for r in found:  # make names unique (user and project may both have "slack1")
         n = names.get(r.name, 0)
         names[r.name] = n + 1
-        unique.append(r if n == 0 else Route(f"{r.name}-{n + 1}", r.type, r.events, r.url, r.url_env, r.command, r.origin))
-    return [r for r in unique if event is None or event in r.events]
-
-
-def mode(project: Project | None) -> str:
-    """``"job"`` (jobs and the finalizer send) or ``"login"`` (commands run on a login node send)."""
-    value = ((project.notify if project else {}) or {}).get("from") or _user_notify().get("from") or "job"
-    if value not in ("job", "login"):
-        raise ConfigError(f"[notify] from must be \"job\" or \"login\", not {value!r}.")
-    return value
+        unique.append(r if n == 0 else Route(f"{r.name}-{n + 1}", r.type, r.url, r.url_env, r.command, r.origin))
+    return unique
 
 
 # --------------------------------------------------------------------------- sending
@@ -218,10 +202,14 @@ def _post(url: str, payload: Mapping[str, Any]) -> None:
             body = exc.read().decode(errors="replace")[:200]
             raise RuntimeError(f"HTTP {exc.code}: {body}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+                # The request may have arrived; sending it again could post the message twice.
+                raise RuntimeError(f"no answer from {_redact(url)} within {_TIMEOUT:g}s (the message may have arrived)") from None
             if attempt < 2:
                 time.sleep(2)
                 continue
-            raise RuntimeError(f"cannot reach {_redact(url)}: {getattr(exc, 'reason', exc)}") from None
+            raise RuntimeError(f"cannot reach {_redact(url)}: {reason}") from None
 
 
 def _fenced(subject: str, body: str, limit: int, bold: str) -> str:
@@ -245,7 +233,7 @@ def deliver(route: Route, event: Mapping[str, Any]) -> None:
     else:
         env = {**os.environ, "SLURMKIT_EVENT": event["event"], "SLURMKIT_SUBJECT": subject,
                "SLURMKIT_EVENT_JSON": json.dumps(event, default=str)}
-        for key in ("collection", "run", "attempt", "status", "log"):
+        for key in ("collection", "token"):
             if event.get(key) is not None:
                 env[f"SLURMKIT_{key.upper()}"] = str(event[key])
         proc = subprocess.run(route.target(), shell=True, input=f"{subject}\n\n{text}\n", text=True, env=env,
@@ -290,192 +278,74 @@ def sent_notifications(store: FactStore) -> list[dict[str, Any]]:
     return sorted(out, key=lambda b: b.get("time") or 0)
 
 
-# --------------------------------------------------------------------------- events
+# --------------------------------------------------------------------------- the summary
 
 
 def _host() -> str:
     return socket.gethostname().split(".")[0]
 
 
-def final_epoch(snapshot: Snapshot) -> str | None:
-    """A key for "this set of latest attempts": changes when any run is resubmitted."""
-    ids = sorted(f"{st.run}={st.job_id}" for st in snapshot.runs.values() if st.attempt is not None and st.job_id)
-    if not ids:
-        return None
-    return hashlib.sha1("\n".join(ids).encode()).hexdigest()[:16]
-
-
-def finished(snapshot: Snapshot) -> bool:
-    """The scheduler answered, at least one run was submitted, and none is still being submitted,
-    queued or running. Without the scheduler's answer, runs it was not asked about fold to
-    ``unknown``, which says nothing about whether they ended."""
-    if not snapshot.scheduler_ok:
-        return False
-    submitted = [st for st in snapshot.runs.values() if st.attempt is not None]
-    still_running_orphans = any(st.active for st in snapshot.orphan_runs.values())  # removed from the definition
-    return bool(submitted) and not any(st.active for st in submitted) and not still_running_orphans
-
-
-def final_event(snapshot: Snapshot, store: FactStore | None = None) -> dict[str, Any]:
+def summary_event(snapshot: Snapshot, token: str | None = None) -> dict[str, Any]:
+    """The summary of one submission (``token``), or of every submitted run (``None``)."""
     c = snapshot.collection
     submitted = [st for st in snapshot.runs.values() if st.attempt is not None]
+    mine = [st for st in submitted if token is None or (st.intent or {}).get("token") == token]
+    others_active = sum(1 for st in submitted if st not in mine and st.active)
     counts: dict[str, int] = {}
-    for st in submitted:
-        key = st.cause if st.phase == "final" else st.phase
-        counts[key] = counts.get(key, 0) + 1
-    ok = counts.get("ok", 0)
-    bad = [st for st in submitted if not st.ok]
-    subject = f"slurmkit: {c.name} finished, " + (f"all {ok} ok" if not bad else f"{ok} ok, {len(bad)} not ok")
+    for st in mine:
+        counts[st.status] = counts.get(st.status, 0) + 1
     counts = dict(sorted(counts.items(), key=lambda kv: status_rank(kv[0])))
+    ok = counts.get("ok", 0)
+    bad = [st for st in mine if st.failed]
+    active = [st for st in mine if not st.phase == "final"]
+    if bad or active:
+        verdict = ", ".join(f"{v} {k}" for k, v in counts.items())
+    else:
+        verdict = f"all {ok} ok"
+    subject = f"slurmkit: {c.name} " + ("submission ended" if token else "summary") + f", {verdict}"
     lines = ["  ".join(f"{k} {v}" for k, v in counts.items())]
     if bad:
         lines.append("")
         for st in bad[:15]:
-            what = st.cause or st.phase
             code = f" (exit {st.exit_code})" if st.exit_code not in (None, 0) else ""
-            lines.append(f"{st.run}: {what}{code}, attempt {st.attempt}, job {st.job_id}")
+            lines.append(f"{st.run}: {st.status}{code}, attempt {st.attempt}, job {st.job_id}")
         if len(bad) > 15:
             lines.append(f"... and {len(bad) - 15} more")
-        causes = sorted({st.cause for st in bad if st.cause}, key=status_rank)
-        if causes:
-            lines.append("")
-            lines.append(f"Resubmit: slurmkit resubmit {c.name} --cause {','.join(causes)}")
-    if store is not None:
-        tokens = {(st.intent or {}).get("token") for st in submitted}
-        suppressed = 0
-        for token in tokens:
-            if token and store.exists(facts.notify("job_failed_slot", f"{token}.s{FAILURE_SLOTS - 1}")):
-                suppressed += 1
-        if suppressed:
-            lines.append(f"(failure messages were capped at {FAILURE_SLOTS} per submission)")
+        statuses = sorted({st.status for st in bad}, key=status_rank)
+        lines.append("")
+        lines.append(f"Resubmit: slurmkit resubmit {c.name} --status {','.join(statuses)}")
+    if others_active:
+        lines.append("")
+        lines.append(f"{others_active} run(s) of other submissions of {c.name} are still active.")
+    if not snapshot.scheduler_ok:
+        lines.append("(SLURM did not answer; states may be out of date.)")
     return {
         "event": "final",
         "collection": c.name,
+        "token": token,
         "subject": subject,
         "text": "\n".join(lines),
         "counts": counts,
-        "failed": [{"run": st.run, "cause": st.cause, "phase": st.phase, "exit_code": st.exit_code, "attempt": st.attempt, "job_id": st.job_id} for st in bad],
+        "failed": [{"run": st.run, "status": st.status, "exit_code": st.exit_code, "attempt": st.attempt, "job_id": st.job_id} for st in bad],
+        "others_active": others_active,
         "host": _host(),
         "time": time.time(),
     }
 
 
-def send_final(project: Project | None, snapshot: Snapshot, store: FactStore) -> tuple[str, dict[str, str] | None]:
-    """("sent", outcome) | ("already sent", None) | ("not finished", None) | ("no routes", None)."""
-    if not finished(snapshot):
-        return "not finished", None
-    targets = routes(project, "final")
+def send_summary(project: Project | None, snapshot: Snapshot, store: FactStore, token: str | None = None) -> dict[str, str] | None:
+    """Send the summary to every route; with ``token``, at most once (``None`` if already sent).
+    Returns each route's outcome (``{}`` without routes)."""
+    targets = routes(project)
     if not targets:
-        return "no routes", None
-    epoch = final_epoch(snapshot)
-    if epoch is None:
-        return "not finished", None
-    outcome = _claim_and_send(store, "final", epoch, final_event(snapshot, store), targets)
-    return ("already sent", None) if outcome is None else ("sent", outcome)
-
-
-def _tail(path: str | None, lines: int = 30) -> str:
-    if not path or path.startswith("/dev/"):
-        return ""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 16384))
-            text = f.read().decode(errors="replace")
-    except OSError:
-        return ""
-    return "\n".join(text.splitlines()[-lines:])
-
-
-def describe_status(status: str) -> str:
-    """``exit 3``; ``exit 137: killed by SIGKILL, often out of memory``; ``setup failed``."""
-    if status == "setup":
-        return "setup failed"
-    try:
-        code = int(status)
-    except ValueError:
-        return f"exit {status}"
-    if 128 < code < 128 + 65:
-        try:
-            name = signal.Signals(code - 128).name
-        except ValueError:
-            name = f"signal {code - 128}"
-        hint = ", often out of memory" if name == "SIGKILL" else ""
-        return f"exit {code}: killed by {name}{hint}"
-    return f"exit {code}"
-
-
-def send_job_failed(
-    project: Project | None,
-    store: FactStore,
-    *,
-    collection: str,
-    run: str,
-    attempt: int,
-    restart: int,
-    status: str,
-    token: str,
-    log: str | None = None,
-    host: str | None = None,
-    job_id: str | None = None,
-) -> tuple[str, dict[str, str] | None]:
-    """At most once per failure, at most :data:`FAILURE_SLOTS` per submission (token)."""
-    targets = routes(project, "job_failed")
-    if not targets:
-        return "no routes", None
-    won, _ = store.claim_json(facts.notify("job_failed", f"{run}.a{attempt}.r{restart}"), {"host": _host(), "time": time.time()})
-    if not won:
-        return "already sent", None
-    for k in range(FAILURE_SLOTS):
-        name = facts.notify("job_failed_slot", f"{token}.s{k}")
-        won, _ = store.claim_json(name, {"run": run, "attempt": attempt, "time": time.time()})
-        if won:
-            break
-    else:
-        return "suppressed", None
-    what = describe_status(status)
-    tail = _tail(log)
-    event = {
-        "event": "job_failed",
-        "collection": collection,
-        "run": run,
-        "attempt": attempt,
-        "restart": restart,
-        "status": status,
-        "job_id": job_id,
-        "subject": f"slurmkit: {collection}/{run} failed ({what}; attempt {attempt})",
-        "text": (f"node {host}  job {job_id}  log {log}\n\n" if host or job_id else "") + tail,
-        "log": log,
-        "host": host or _host(),
-        "time": time.time(),
-    }
-    if k == FAILURE_SLOTS - 1:
-        event["text"] += f"\n\n(last failure message for submission {token}; the final summary has the rest)"
-    outcome = _send(event, targets)
-    store.publish_json(facts.notify("result", hashlib.sha1(f"{run}.a{attempt}.r{restart}".encode()).hexdigest()[:16]),
-                       {"claim": facts.notify("job_failed", f"{run}.a{attempt}.r{restart}"), "event": "job_failed", "outcome": outcome, "time": time.time()})
-    return "sent", outcome
-
-
-def send_due(project: Project, snapshot: Snapshot, store: FactStore) -> list[str]:
-    """``notify_from = "login"``: send failures and the final summary that are due, once each."""
-    messages = []
-    if routes(project, "job_failed"):
-        for st in snapshot.runs.values():
-            if st.phase != "final" or st.cause not in ("error", "setup") or st.attempt is None:
-                continue
-            intent = st.intent or {}
-            status = "setup" if st.cause == "setup" else str(st.exit_code if st.exit_code is not None else "?")
-            result, _ = send_job_failed(project, store, collection=snapshot.collection.name, run=st.run, attempt=st.attempt,
-                                        restart=st.restart, status=status, token=str(intent.get("token") or "unknown"),
-                                        log=intent.get("log"), job_id=st.job_id)
-            if result == "sent":
-                messages.append(f"sent job_failed for {st.run}")
-    result, _ = send_final(project, snapshot, store)
-    if result == "sent":
-        messages.append("sent the final summary")
-    return messages
+        return {}
+    event = summary_event(snapshot, token)
+    if token is None:
+        outcome = _send(event, targets)
+        store.publish_json(facts.notify("result", hashlib.sha1(f"manual{time.time()}{os.getpid()}".encode()).hexdigest()[:16]),
+                           {"claim": None, "event": "final", "outcome": outcome, "time": time.time()})
+        return outcome
+    return _claim_and_send(store, "final", token, event, targets)
 
 
 def send_test(project: Project | None, only: str | None = None) -> dict[str, str]:

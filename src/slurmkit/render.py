@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -75,8 +74,6 @@ def render_script(
     tasks_file: Path,
     sbatch_output_dir: Path,
     project_root: Path,
-    python: str | None = None,
-    notify_failures: bool = False,
 ) -> str:
     q = shlex.quote
     header = [
@@ -97,8 +94,6 @@ def render_script(
         f"SK_DONE={q(collection.done or '')}",
         f"SK_METRICS={q(collection.metrics or '')}",
         f"SK_PROJECT={q(str(project_root))}",
-        f"SK_PYTHON={q(python or sys.executable)}",
-        f"SK_NOTIFY={1 if notify_failures else 0}",
     ]
     setup = []
     for i, line in enumerate(collection.setup, 1):
@@ -170,14 +165,6 @@ sk_exit() {
   sk_publish "$SK_RUN~a$SK_ATTEMPT~exit~r$SK_RESTART~$1" "{\"host\": \"$SK_HOST\", \"signal\": $sig, \"time\": $(date +%s)}"
   [ $? = 2 ] && echo "slurmkit: could not record the exit status in $SK_STATE"
   echo "=== slurmkit exit=$1 end=$(date '+%Y-%m-%dT%H:%M:%S')"
-  # A failed command (not a kill by SLURM: those are in the final summary) sends job_failed.
-  if [ "$1" != 0 ] && [ -z "$SK_SIGNAL" ] && [ "$SK_NOTIFY" = 1 ]; then
-    local t=""; command -v timeout >/dev/null 2>&1 && t="timeout 120"
-    $t "$SK_PYTHON" -m slurmkit notify job-failed --state "$SK_STATE" --project "$SK_PROJECT" \
-      --collection "$SK_COLLECTION" --run "$SK_RUN" --attempt "$SK_ATTEMPT" --restart "$SK_RESTART" \
-      --status "$1" --token "$SK_TOKEN" --log "$SK_LOG" --host "$SK_HOST" --job "${SK_ARRAY}_${SK_INDEX}" </dev/null \
-      || echo "slurmkit: could not send the job_failed notification"
-  fi
 }
 sk_setup_failed() { echo "slurmkit: setup line $1 failed"; sk_exit setup; exit 1; }
 

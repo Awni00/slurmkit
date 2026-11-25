@@ -19,7 +19,8 @@ from slurmkit.project import Project
 from slurmkit.protocol import claim_attempt, publish_manifest, job_name, void_group
 from slurmkit.render import Task, render_script, render_tasks
 from slurmkit.store import Store
-from slurmkit.submit import done_checker, plan_new, plan_resubmit, submit
+from slurmkit.results import LoadedCollection
+from slurmkit.submit import plan_new, submit
 from slurmkit.tracker import refresh
 
 TRAIN = textwrap.dedent(
@@ -86,7 +87,7 @@ def wait_for_line(path, text, timeout=30.0):
 
 
 def snap(c, proj, backend, **kw):
-    return refresh(c, Store(proj.collection_state(c.name)), backend, done_exists=done_checker(proj, c), **kw)
+    return refresh(c, Store(proj.collection_state(c.name)), backend, **kw)
 
 
 def test_submit_runs_groups_and_records_outcomes(proj, local):
@@ -97,7 +98,7 @@ def test_submit_runs_groups_and_records_outcomes(proj, local):
         Run("nodone", {"mode": "nodone"}),
         Run("big", {"mode": "ok"}, resources=Resources(mem="2G")),
     ])
-    report = submit(plan_new(snap(c, proj, be)), proj, be)
+    report = submit(plan_new(snap(c, proj, be), proj), proj, be)
     assert [len(g.choices) for g in report.groups] == [3, 1] and all(g.outcome == "submitted" for g in report.groups)
     be.wait()
     s = snap(c, proj, be)
@@ -115,14 +116,14 @@ def test_submit_runs_groups_and_records_outcomes(proj, local):
     script = next((proj.scripts_dir / "e2e").glob("*.g1.sh")).read_text()
     assert "#SBATCH --mem=2G" in script and len(script.encode()) < 50_000
     # Submitting again does nothing: every run has an attempt.
-    again = plan_new(snap(c, proj, be))
+    again = plan_new(snap(c, proj, be), proj)
     assert again.chosen == [] and sorted(again.skipped["completed"]) == ["big", "ok1"]
 
 
 def test_time_limit_forwards_term_and_the_command_checkpoints(proj, local):
     be = local(time_limit=3.0, kill_wait=10)  # long enough for Python to install its handler under load
     c = coll([Run("slow", {"mode": "ok", "sleep": 30})])
-    submit(plan_new(snap(c, proj, be)), proj, be)
+    submit(plan_new(snap(c, proj, be), proj), proj, be)
     be.wait(30)
     st = snap(c, proj, be).runs["slow"]
     assert (st.state, st.cause) == ("TIMEOUT", "timeout")
@@ -136,7 +137,7 @@ def test_without_signal_handling_the_command_is_killed_after_the_grace_period(pr
     (proj.root / "stubborn.py").write_text("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n")
     be = local(time_limit=0.5, kill_wait=1.0)
     c = Collection(name="stub", command=[sys.executable, "stubborn.py"], runs=[Run("s")])
-    submit(plan_new(snap(c, proj, be)), proj, be)
+    submit(plan_new(snap(c, proj, be), proj), proj, be)
     be.wait(30)
     assert snap(c, proj, be).runs["s"].cause == "timeout"
 
@@ -144,7 +145,7 @@ def test_without_signal_handling_the_command_is_killed_after_the_grace_period(pr
 def test_cancel_and_requeue(proj, local):
     be = local(kill_wait=10)
     c = coll([Run("cancel_me", {"mode": "ok", "sleep": 30}), Run("requeue_me", {"mode": "ok", "sleep": 3})])
-    report = submit(plan_new(snap(c, proj, be)), proj, be)
+    report = submit(plan_new(snap(c, proj, be), proj), proj, be)
     array = report.groups[0].array_id
     for run in ("cancel_me", "requeue_me"):  # wait until each program runs (and has its signal handler)
         wait_for_line(proj.log_dir / f"e2e/{run}/a1.log", "train start")
@@ -164,7 +165,7 @@ def test_cancel_and_requeue(proj, local):
 def test_setup_failure(proj, local):
     be = local()
     c = coll([Run("a", {"mode": "ok"})], setup=["true", "false"])
-    submit(plan_new(snap(c, proj, be)), proj, be)
+    submit(plan_new(snap(c, proj, be), proj), proj, be)
     be.wait()
     st = snap(c, proj, be).runs["a"]
     assert (st.state, st.cause) == ("FAILED", "setup")
@@ -192,38 +193,35 @@ def test_voided_group_never_runs_its_command(proj, local):
     assert not [n for n in store.names() if "~exit~" in n]
 
 
-def test_resubmit_with_retry_overrides(proj, local):
+def test_resubmit_from_a_script_scales_what_the_last_attempt_had(proj, local):
     be = local()
-    c = coll([Run("a", {"mode": "fail"}, resources=Resources(mem="1G", time="00:10:00"))], retry={"error": {"mem": "x2", "resume": True}})
-    submit(plan_new(snap(c, proj, be)), proj, be)
+    c = coll([Run("a", {"mode": "fail"}, resources=Resources(mem="1G", time="00:10:00")), Run("b", {"mode": "ok"})])
+    submit(plan_new(snap(c, proj, be), proj), proj, be)
     be.wait()
-    s = snap(c, proj, be)
-    assert s.runs["a"].cause == "error"
-    plan = plan_resubmit(s, causes=["error"])
-    assert [(ch.run, ch.attempt, dict(ch.overrides)) for ch in plan.chosen] == [("a", 2, {"mem": "x2", "resume": True})]
-    report = submit(plan, proj, be)
-    assert report.groups[0].sbatch_args == ["--time=00:10:00", "--mem=2G"]
-    be.wait()
-    s = snap(c, proj, be)
-    assert (s.runs["a"].attempt, s.runs["a"].cause) == (2, "error")
-    assert (proj.root / "results/e2e/a/resumed").exists()  # resume override -> SLURMKIT_RESUMING=1
-    intent = Store(proj.collection_state("e2e")).read_json(facts.intent("a", 2))
-    assert intent["reason"] == "resubmit: error" and intent["overrides"] == {"mem": "x2", "resume": True}
-
-
-def test_max_attempts(proj, local):
-    be = local()
-    c = coll([Run("a", {"mode": "fail"})], max_attempts=1)
-    submit(plan_new(snap(c, proj, be)), proj, be)
-    be.wait()
-    plan = plan_resubmit(snap(c, proj, be), failed=True)
-    assert plan.chosen == [] and plan.skipped["at max_attempts"] == ["a"]
+    loaded = LoadedCollection(proj, snap(c, proj, be), be)
+    assert [r.status for r in loaded.runs] == ["error", "ok"]
+    more_memory = lambda r: r.resources.scaled(mem=2)  # noqa: E731
+    for expected in ("2G", "4G"):  # each retry doubles what the previous attempt had
+        failed = [r for r in loaded.runs if r.status == "error"]
+        report = loaded.submit(failed, resources=more_memory, resume=True)
+        assert report.ok and report.groups[0].sbatch_args == ["--time=00:10:00", f"--mem={expected}"]
+        be.wait()
+        loaded.refresh()
+        a = loaded.run("a")
+        assert (a.status, a.resources.mem, a.exit_code) == ("error", expected, 3)
+    assert a.attempt == 3 and (proj.root / "results/e2e/a/resumed").exists()  # resume -> SLURMKIT_RESUMING=1
+    assert "exit=3" in a.log_tail() and a.log.name == "a3.log"
+    intent = Store(proj.collection_state("e2e")).read_json(facts.intent("a", 3))
+    assert intent["reason"] == "error" and intent["resources"] == {"time": "00:10:00", "mem": "4G"} and intent["resume"]
+    # A dict sets fields over the definition's resources.
+    report = loaded.submit(["b"], resources={"partition": "other"}, dry_run=True)
+    assert report.groups[0].sbatch_args == ["--partition=other"]
 
 
 def test_dry_run_writes_nothing(proj, local):
     be = local()
     c = coll([Run("a"), Run("b", resources=Resources(gpus="1"))])
-    report = submit(plan_new(snap(c, proj, be)), proj, be, dry_run=True)
+    report = submit(plan_new(snap(c, proj, be), proj), proj, be, dry_run=True)
     assert [g.outcome for g in report.groups] == ["dry-run", "dry-run"]
     assert not proj.collection_state("e2e").exists() and not be.arrays
 
@@ -246,14 +244,14 @@ def test_submission_limit_stops_cleanly_and_submit_continues_later(proj):
     be = LimitedBackend(1)
     try:
         c = coll([Run(f"r{i}", {"mode": "ok"}, resources=Resources(mem=f"{i + 1}G")) for i in range(3)])
-        report = submit(plan_new(snap(c, proj, be)), proj, be)
+        report = submit(plan_new(snap(c, proj, be), proj), proj, be)
         assert [g.outcome for g in report.groups] == ["submitted", "stopped", "stopped"]
         assert report.stopped and "jobs per hour" in report.stopped and report.remaining == 2
         s = snap(c, proj, be)
         assert s.runs["r1"].phase == "new" and s.runs["r1"].next_attempt == 2  # the refused group was voided at once
         assert s.runs["r2"].phase == "new" and s.runs["r2"].next_attempt == 1  # never claimed
         be.allowed = 5
-        report = submit(plan_new(s), proj, be)
+        report = submit(plan_new(s, proj), proj, be)
         assert sorted(ch.run for g in report.groups for ch in g.choices) == ["r1", "r2"]
         be.wait()
         assert all(st.ok for st in snap(c, proj, be).runs.values())
@@ -268,14 +266,14 @@ def test_submit_refuses_when_the_scheduler_cannot_be_asked(proj, local):
 
     c = coll([Run("a", {"mode": "ok", "sleep": 5})])
     up = local()
-    submit(plan_new(snap(c, proj, up)), proj, up)
+    submit(plan_new(snap(c, proj, up), proj), proj, up)
     c = coll([Run("a", {"mode": "ok", "sleep": 5}), Run("b")])
     down = Down()
     try:
         s = snap(c, proj, down)
         assert not s.scheduler_ok and any("scheduler unavailable" in w for w in s.warnings)
         with pytest.raises(BackendError, match="not submitting"):
-            submit(plan_new(s), proj, down)
+            submit(plan_new(s, proj), proj, down)
     finally:
         down.close()
 
@@ -284,8 +282,8 @@ def test_two_submitters_never_double_submit(proj, local):
     be = local()
     c = coll([Run(f"r{i}", {"mode": "ok"}) for i in range(5)])
     s1, s2 = snap(c, proj, be), snap(c, proj, be)  # both plan from the same view
-    r1 = submit(plan_new(s1), proj, be)
-    r2 = submit(plan_new(s2), proj, be)
+    r1 = submit(plan_new(s1, proj), proj, be)
+    r2 = submit(plan_new(s2, proj), proj, be)
     assert r1.submitted_runs == 5 and r2.submitted_runs == 0 and sorted(r2.lost) == [f"r{i}" for i in range(5)]
     be.wait()
     assert all(st.ok and st.attempt == 1 for st in snap(c, proj, be).runs.values())
@@ -311,7 +309,8 @@ def _wrapper(tmp_path, command, setup=(), signal_before_end=None):
     import os
     import subprocess
 
-    c = Collection(name="c", command=command, runs=[Run("a")], setup=list(setup), signal_before_end=signal_before_end)
+    c = Collection(name="c", command=command, runs=[Run("a")], setup=list(setup), signal_before_end=signal_before_end,
+                   done="final.json" if signal_before_end else None)
     state = tmp_path / "state"
     state.mkdir()
     tasks = tmp_path / "t.sh"

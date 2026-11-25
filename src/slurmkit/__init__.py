@@ -4,7 +4,7 @@ from ._version import __version__
 from .define import Collection, DefinitionError, Resources, Run, grid
 from .job import Job, job
 from .load import load_collection, load_collections
-from .results import Results, load
+from .results import LoadedCollection, RunView, load
 
 __all__ = [
     "Collection",
@@ -18,5 +18,6 @@ __all__ = [
     "load",
     "load_collection",
     "load_collections",
-    "Results",
+    "LoadedCollection",
+    "RunView",
 ]

@@ -122,9 +122,23 @@ def test_done_file_rules():
     w.sched.finish(f"{arr}_0", "COMPLETED", 0)
     w.sched.finish(f"{arr}_1", "COMPLETED", 0)
     w.store.publish(facts.done("a", 1, 0), "{}")
-    s = w.snap(done_exists=lambda r: r == "b")
+    s = w.snap()
     assert s.runs["a"].cause == "ok"
-    assert s.runs["b"].cause == "no_result" and s.runs["b"].done_file  # a file not written by this attempt does not count
+    assert s.runs["b"].cause == "no_result"
+
+
+def test_a_stop_after_usr1_without_result_is_a_timeout():
+    w = World(runs=("a", "b", "c"), done="final.json")
+    arr = w.submit(["a", "b", "c"])
+    for i, r in enumerate(["a", "b", "c"]):
+        w.sched.finish(f"{arr}_{i}", "COMPLETED" if r != "c" else "FAILED", 0 if r != "c" else 3)
+    w.store.publish(facts.exit_("a", 1, 0, "0"), '{"signal": "USR1"}')  # checkpointed and stopped
+    w.store.publish(facts.exit_("b", 1, 0, "0"), '{"signal": "USR1"}')  # finished anyway: done written
+    w.store.publish(facts.done("b", 1, 0), "{}")
+    w.store.publish(facts.exit_("c", 1, 0, "3"), '{"signal": "USR1"}')  # exited non-zero after USR1
+    s = w.snap()
+    assert [s.runs[r].status for r in "abc"] == ["timeout", "ok", "timeout"]
+    assert s.runs["a"].signal == "USR1"
 
 
 def test_setup_failure_cause():
@@ -215,27 +229,6 @@ def test_void_attempts_are_skipped_and_numbering_continues():
     arr = w.submit(["a"], token="tok00002", n=2)
     s = w.snap()
     assert s.runs["a"].attempt == 2 and s.runs["a"].attempts == 2 and s.runs["a"].job_id == f"{arr}_0"
-    assert s.runs["a"].tries == 1  # the voided attempt does not count
-
-
-def test_refused_submissions_do_not_use_up_max_attempts(tmp_path):
-    from slurmkit.project import Project
-    from slurmkit.store import Store
-    from slurmkit.submit import plan_new, submit
-
-    (tmp_path / ".slurmkit").mkdir()
-    project = Project.at(tmp_path)
-    c = Collection(name="c", command=["true"], runs=[Run("a")], max_attempts=2)
-    sched, store = FakeScheduler(), Store(project.collection_state("c"))
-    sched.submit_limit = 0  # every sbatch is refused: the group is voided
-    for _ in range(3):
-        report = submit(plan_new(refresh(c, store, sched)), project, sched)
-        assert report.stopped
-    st = refresh(c, store, sched).runs["a"]
-    assert st.attempts == 3 and st.tries == 0
-    sched.submit_limit = None
-    plan = plan_new(refresh(c, store, sched))
-    assert [ch.run for ch in plan.chosen] == ["a"] and not plan.skipped.get("at max_attempts")
 
 
 def test_changed_definition_and_orphans():

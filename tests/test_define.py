@@ -121,7 +121,7 @@ def test_spec_hash_tracks_what_matters():
     assert make(setup=["module load x"]).spec_hash(Run("a", {"lr": 0.1})) != h
     assert make(command=["python", "other.py"]).spec_hash(Run("a", {"lr": 0.1})) != h
     assert make(done="final.json").spec_hash(Run("a", {"lr": 0.1})) != h
-    assert make(description="x").spec_hash(Run("a", {"lr": 0.1})) == h
+    assert make(max_parallel=2).spec_hash(Run("a", {"lr": 0.1})) == h
 
 
 def test_results_dir():
@@ -196,16 +196,27 @@ def test_load_a_single_module_level_collection(tmp_path):
         load_collection(f)
 
 
-def test_override_values_that_start_with_x():
-    from slurmkit import Resources
+def test_resources_scaled_and_replaced():
+    r = Resources(partition="day", mem="4G", time="01:00:00", extra=["--requeue"])
+    assert r.scaled(mem=1.5).mem == "6G" and r.scaled(mem=1.5).time == "01:00:00"
+    assert r.scaled(mem=1.5).scaled(mem=1.5).mem == "9G"  # compounds from what it is given
+    assert r.scaled(time=2.5).time == "02:30:00" and r.scaled(mem=0.3).mem == "1229M"
+    assert r.replace(partition="xl", constraint="xeon").partition == "xl"
+    assert Resources.from_dict(r.to_dict()) == r
+    with pytest.raises(DefinitionError, match="not set"):
+        Resources().scaled(mem=2)
+    with pytest.raises(DefinitionError, match="positive"):
+        r.scaled(time=0)
+    with pytest.raises(DefinitionError, match="Unknown resource field"):
+        r.replace(memory="8G")
 
-    r = Resources(partition="day", mem="4G", time="01:00:00")
-    out = r.with_overrides({"partition": "xl", "constraint": "xeon", "mem": "x2"})
-    assert (out.partition, out.constraint, out.mem) == ("xl", "xeon", "8G")
-    with pytest.raises(DefinitionError, match="only mem and time"):
-        r.with_overrides({"cpus": "x2"})
-    with pytest.raises(DefinitionError, match="x<number>"):
-        r.with_overrides({"mem": "xlarge"})
+
+def test_signal_before_end_needs_done_and_done_needs_results():
+    with pytest.raises(DefinitionError, match="signal_before_end needs done"):
+        make(signal_before_end="5m")
+    with pytest.raises(DefinitionError, match="needs results"):
+        make(done="final.json", results=None)
+    assert make(signal_before_end="5m", done="final.json").signal_before_end == "5m"
 
 
 def test_job_files_may_live_in_a_subfolder(tmp_path, monkeypatch):

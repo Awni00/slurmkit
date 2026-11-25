@@ -1,8 +1,7 @@
 """Derive the state of every run from facts and scheduler records.
 
 :func:`fold` is a pure function of its inputs: the definition, a read-only view of the facts
-(immutable, so reading them is repeatable), the scheduler's records, the time and which ``done``
-files exist. It decides nothing by itself; it reports what recovery and which observations a
+(immutable, so reading them is repeatable), the scheduler's records and the time. It decides nothing by itself; it reports what recovery and which observations a
 caller should publish (:attr:`Snapshot.recovery`, :attr:`Snapshot.to_publish`).
 
 Ordering uses attempt and restart numbers only. Time is used for the recovery delay alone.
@@ -26,6 +25,8 @@ __all__ = [
     "Snapshot",
     "STATUS_ORDER",
     "fold",
+    "status_matches",
+    "status_rank",
     "index_facts",
     "jobs_to_query",
 ]
@@ -38,6 +39,14 @@ STATUS_ORDER = ("ok", "running", "finishing", "pending", "submitting", "new", "u
 
 def status_rank(status: str | None) -> int:
     return STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER)
+
+
+def status_matches(st: "RunState", wanted: Iterable[str]) -> bool:
+    """``st.status`` is one of ``wanted``; ``failed`` means any final status but ok, ``active``
+    any of submitting, pending, running and finishing."""
+    wanted = set(wanted)
+    return st.status in wanted or ("failed" in wanted and st.failed) or ("active" in wanted and st.active)
+
 _CAUSE_BY_STATE = {
     "COMPLETED": "ok",
     "FAILED": "error",
@@ -67,19 +76,24 @@ class RunState:
     phase: str = "new"  # new | submitting | pending | running | finishing | final | unknown
     attempt: int | None = None  # latest attempt that is not void
     attempts: int = 0  # highest attempt number ever claimed (void or not)
-    tries: int = 0  # claimed attempts that were not voided (they were, or may have been, submitted)
     job_id: str | None = None
     restart: int = 0
     state: str | None = None  # scheduler state, normalised
     cause: str | None = None  # for final attempts: one of CAUSES
     exit_code: int | None = None
+    signal: str | None = None  # set only when it decides the cause (see _observe); RunView reads it always
+    exit_fact: str | None = None  # name of the exit fact of the restart shown
     start: str | None = None
     end: str | None = None
     spec_hash: str | None = None  # of the latest attempt
     changed: bool = False  # the definition changed since the latest attempt was submitted
-    done_file: bool = False  # the run's done file exists now
     intent: Mapping[str, Any] | None = field(default=None, repr=False)
     note: str | None = None
+
+    @property
+    def status(self) -> str:
+        """One word: the cause of a final attempt (``ok``, ``timeout``, …), else the phase."""
+        return (self.cause or "error") if self.phase == "final" else self.phase
 
     @property
     def next_attempt(self) -> int:
@@ -124,8 +138,8 @@ class Snapshot:
     def counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
         for st in self.runs.values():
-            out[st.cause if st.phase == "final" else st.phase] += 1
-        return dict(out)
+            out[st.status] += 1
+        return dict(sorted(out.items(), key=lambda kv: status_rank(kv[0])))
 
 
 # --------------------------------------------------------------------------- fact index
@@ -192,19 +206,6 @@ def index_facts(view: FactView) -> FactIndex:
 
 
 # --------------------------------------------------------------------------- the fold
-
-
-def _voided(index: FactIndex, run: str, n: int) -> bool:
-    """Attempt ``n`` was voided: its group was voided, or its group's manifest left it out."""
-    intent = index.intent(run, n)
-    token, group = intent.get("token"), intent.get("group")
-    if not isinstance(token, str) or not isinstance(group, int):
-        return False
-    bind = index.bind(token, group)
-    if bind is not None and bind.get("void"):
-        return True
-    manifest = index.manifest(token, group)
-    return manifest is not None and f"{run}~a{n}" not in (manifest.get("tasks") or [])
 
 
 def _resolve(index: FactIndex, run: str, n: int, now: float, delay: float, recovery: dict, warnings: list) -> tuple[str, str | None]:
@@ -281,24 +282,21 @@ def fold(
     records: Mapping[str, JobRecord] | None,
     now: float,
     *,
-    done_files: Iterable[str] = (),
     delay: float = RECOVERY_DELAY,
 ) -> Snapshot:
     """The state of every run. ``records=None`` means the scheduler could not be asked."""
     index = view if isinstance(view, FactIndex) else index_facts(view)
-    done_files = set(done_files)
     recovery: dict[tuple[str, int], Recovery] = {}
     to_publish: list[tuple[str, dict]] = []
     warnings: list[str] = []
     states: dict[str, RunState] = {}
 
     for run_id in _run_ids(collection, index):
-        st = RunState(run_id, done_file=run_id in done_files)
+        st = RunState(run_id)
         states[run_id] = st
         attempts = index.attempts.get(run_id, {})
         claimed = [n for n, a in attempts.items() if a.has_intent]
         st.attempts = max(claimed, default=0)
-        st.tries = sum(1 for n in claimed if not _voided(index, run_id, n))
         for n in sorted(claimed, reverse=True):
             kind, job_id = _resolve(index, run_id, n, now, delay, recovery, warnings)
             if kind == "void":
@@ -380,11 +378,19 @@ def _observe(
     st.phase = "final"
     if st.exit_code is None and st.restart in a.exits:
         st.exit_code = _int(a.exits[st.restart])
+    if st.restart in a.exits:
+        st.exit_fact = facts.exit_(st.run, n, st.restart, a.exits[st.restart])
     cause = _CAUSE_BY_STATE.get(st.state, "error")
     if cause == "ok" and collection.done and not a.dones:
         cause = "no_result"
     if cause == "error" and a.exits.get(st.restart) == "setup":
         cause = "setup"
+    if cause in ("no_result", "error") and not a.dones and st.exit_fact and index is not None:
+        # Stopped early by signal_before_end (USR1: a checkpoint, then exit) without its result.
+        # Read only here, so a fold of finished runs does not read every exit fact.
+        st.signal = (index.body(st.exit_fact) or {}).get("signal")
+        if st.signal == "USR1":
+            cause = "timeout"
     st.cause = cause
 
 

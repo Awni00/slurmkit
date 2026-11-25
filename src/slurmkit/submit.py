@@ -16,15 +16,15 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ._version import __version__
 from .backend.base import Backend, BackendError, SubmitLimitError, SubmitRejected
-from .define import OVERRIDE_KEYS, Collection, DefinitionError, Resources
-from .fold import RunState, Snapshot
+from .define import Collection, DefinitionError, Resources
+from .fold import STATUS_ORDER, RunState, Snapshot, status_matches
 from .project import Project
 from .protocol import bind_submitted, claim_attempt, group_bind, job_name, new_token, publish_manifest, void_group
 from .render import Task, render_script, render_tasks
 from .store import Store
 from .workspace import relative_source
 
-__all__ = ["Choice", "Plan", "SubmitReport", "done_checker", "plan_new", "plan_resubmit", "submit"]
+__all__ = ["Choice", "Plan", "SubmitReport", "effective_resources", "plan_new", "plan_runs", "select", "submit"]
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,8 @@ class Choice:
     run: str
     attempt: int
     reason: str
-    overrides: Mapping[str, Any] = field(default_factory=dict)
+    resources: Resources  # what the attempt is submitted with (project defaults, definition, changes)
+    resume: bool = False
 
 
 @dataclass
@@ -50,82 +51,75 @@ class Plan:
 # --------------------------------------------------------------------------- planning
 
 
-def _at_max(collection: Collection, st: RunState) -> bool:
-    """Voided attempts (refused by sbatch, or never submitted) do not count."""
-    return collection.max_attempts is not None and st.tries >= collection.max_attempts
+def effective_resources(project: Project, collection: Collection, run_id: str) -> Resources:
+    """The project's defaults, then the collection's resources, then the run's."""
+    return project.defaults.merged(collection.resources_for(collection.run(run_id)))
 
 
-def _select(snapshot: Snapshot, runs: Iterable[str] | None) -> list[RunState]:
+def _states(snapshot: Snapshot, runs: Iterable[str] | None) -> list[RunState]:
     if runs is None:
         return list(snapshot.runs.values())
+    runs = list(dict.fromkeys(runs))
     unknown = [r for r in runs if r not in snapshot.runs]
     if unknown:
         raise DefinitionError(f"{snapshot.collection.name} has no run(s) {', '.join(unknown)}")
     return [snapshot.runs[r] for r in runs]
 
 
-def plan_new(snapshot: Snapshot, *, runs: Iterable[str] | None = None, include_done: bool = False) -> Plan:
+def select(snapshot: Snapshot, *, runs: Iterable[str] | None = None, statuses: Iterable[str] | None = None,
+           changed: bool = False) -> list[str]:
+    """Run ids matching every criterion given: named ``runs``, a status in ``statuses`` (also
+    ``failed`` and ``active``), and changed since their last submission (``changed``)."""
+    statuses = set(statuses or ())
+    unknown = statuses - set(STATUS_ORDER) - {"failed", "active"}
+    if unknown:
+        raise DefinitionError(f"Unknown status(es) {', '.join(sorted(unknown))}; use {', '.join(STATUS_ORDER)}, failed or active.")
+    return [st.run for st in _states(snapshot, runs)
+            if (not statuses or status_matches(st, statuses)) and (not changed or st.changed)]
+
+
+def plan_new(snapshot: Snapshot, project: Project, *, runs: Iterable[str] | None = None) -> Plan:
     """Runs that were never submitted (or whose every attempt was void)."""
     plan = Plan(snapshot)
     c = snapshot.collection
-    for st in _select(snapshot, runs):
+    for st in _states(snapshot, runs):
         if st.changed:
             plan.changed.append(st.run)
         if st.active:
             plan.skipped["active"].append(st.run)
         elif st.phase == "new":
-            if st.done_file and not include_done:
-                plan.skipped["done file exists"].append(st.run)
-            elif _at_max(c, st):
-                plan.skipped["at max_attempts"].append(st.run)
-            else:
-                plan.chosen.append(Choice(st.run, st.next_attempt, "new"))
+            plan.chosen.append(Choice(st.run, st.next_attempt, "new", effective_resources(project, c, st.run)))
         elif st.ok:
             plan.skipped["completed"].append(st.run)
         elif st.failed:
-            plan.skipped[f"failed ({st.cause}); use resubmit"].append(st.run)
+            plan.skipped[f"{st.status}; use resubmit"].append(st.run)
         else:
             plan.skipped[st.phase].append(st.run)
     return plan
 
 
-def plan_resubmit(
+def plan_runs(
     snapshot: Snapshot,
+    project: Project,
+    runs: Iterable[str],
     *,
-    runs: Iterable[str] | None = None,
-    causes: Iterable[str] | None = None,
-    failed: bool = False,
-    changed: bool = False,
-    overrides: Mapping[str, Any] | None = None,
+    resources: Mapping[str, Resources] | None = None,
+    resume: bool = False,
 ) -> Plan:
-    """Runs to submit again: failed with one of ``causes``, any failure (``failed``), changed
-    definitions (``changed``), or named ``runs``. Active runs are never chosen.
-
-    Overrides for each run are the collection's ``retry[cause]`` defaults, then ``overrides``.
-    """
-    overrides = dict(overrides or {})
-    unknown = set(overrides) - OVERRIDE_KEYS
-    if unknown:
-        raise DefinitionError(f"Unknown override(s) {', '.join(sorted(unknown))}; use {', '.join(sorted(OVERRIDE_KEYS))}.")
-    causes = set(causes or ())
-    named = runs is not None
+    """A new attempt of each of ``runs`` (active runs are skipped), with ``resources[run]`` if
+    given, else the definition's resources."""
     plan = Plan(snapshot)
     c = snapshot.collection
-    for st in _select(snapshot, runs):
+    resources = resources or {}
+    for st in _states(snapshot, runs):
         if st.changed:
             plan.changed.append(st.run)
         if st.active:
             plan.skipped["active"].append(st.run)
             continue
-        wanted = named or (failed and st.failed) or (st.failed and st.cause in causes) or (changed and st.changed)
-        if not wanted:
-            continue
-        if _at_max(c, st):
-            plan.skipped["at max_attempts"].append(st.run)
-            continue
-        reason = "changed" if changed and st.changed else (st.cause or st.phase)
-        merged = {**(c.retry.get(st.cause, {}) if st.cause else {}), **overrides}
-        plan.chosen.append(Choice(st.run, st.next_attempt, f"resubmit: {reason}", merged))
+        reason = "new" if st.phase == "new" else ("changed" if st.changed else st.status)
+        res = resources.get(st.run) or effective_resources(project, c, st.run)
+        plan.chosen.append(Choice(st.run, st.next_attempt, reason, res, resume))
     return plan
 
 
@@ -149,29 +143,34 @@ class SubmitReport:
     lost: list[str] = field(default_factory=list)  # another submitter claimed these attempts first
     stopped: str | None = None  # why submission stopped early (e.g. a submission limit)
     remaining: int = 0  # runs not submitted because of an early stop
+    finalizer: str | None = None  # job id of the job that sends the final summary
+    finalizer_error: str | None = None
+    skipped: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def submitted_runs(self) -> int:
         return sum(len(g.choices) for g in self.groups if g.outcome == "submitted")
 
+    @property
+    def ok(self) -> bool:
+        """Nothing was refused, uncertain or stopped early."""
+        return not self.stopped and not any(g.outcome in ("rejected", "uncertain") for g in self.groups)
 
-def done_checker(project: Project, collection: Collection) -> Callable[[str], bool]:
-    """Whether a run's done file exists (only for results folders that do not depend on the attempt)."""
-    if not collection.done or not collection.results or "{attempt}" in collection.results:
-        return lambda run_id: False
-
-    def check(run_id: str) -> bool:
-        folder = collection.results_dir(collection.run(run_id))
-        return (project.resolve(folder) / collection.done).exists()
-
-    return check
-
-
-def _notify_failures(project: Project) -> bool:
-    """Whether jobs send ``job_failed`` themselves (a route wants it and ``notify.from`` is "job")."""
-    from . import notify
-
-    return notify.mode(project) == "job" and bool(notify.routes(project, "job_failed"))
+    def __str__(self) -> str:
+        lines = []
+        for g in self.groups:
+            what = f"array {g.array_id}" if g.array_id else g.outcome
+            lines.append(f"{g.outcome} {what}: {len(g.choices)} run(s) [{' '.join(g.sbatch_args)}]"
+                         + (f" - {g.message}" if g.message else ""))
+        for reason, names in self.skipped.items():
+            lines.append(f"skipped {len(names)} {reason}: {', '.join(names[:5])}" + (" …" if len(names) > 5 else ""))
+        if self.stopped:
+            lines.append(f"stopped: {self.stopped} ({self.remaining} run(s) left)")
+        if self.finalizer:
+            lines.append(f"finalizer {self.finalizer} will send the final summary")
+        if self.finalizer_error:
+            lines.append(f"no finalizer: {self.finalizer_error}")
+        return "\n".join(lines) or "nothing to submit"
 
 
 def _git(root: Path) -> dict[str, Any] | None:
@@ -191,23 +190,26 @@ def submit(
     backend: Backend,
     *,
     dry_run: bool = False,
+    finalize: bool = True,
     now: Callable[[], float] = time.time,
     on_group: Callable[[Group], None] | None = None,
 ) -> SubmitReport:
-    """Submit ``plan.chosen`` as arrays, one ``sbatch`` per group of identical resources."""
+    """Submit ``plan.chosen`` as arrays, one ``sbatch`` per group of identical resources, then (if
+    a notification route is set) the finalizer that sends this submission's summary."""
+    from .workspace import check_source
+
     collection = plan.collection
+    check_source(project, collection)
     if not plan.snapshot.scheduler_ok and not dry_run:
         raise BackendError("The scheduler could not be asked about running jobs; not submitting (try again).")
     store = Store(project.collection_state(collection.name))
     token = new_token()
-    report = SubmitReport(token)
+    report = SubmitReport(token, skipped={k: v for k, v in plan.skipped.items() if v})
 
     # Group by the final sbatch arguments; split groups larger than the cluster allows.
     by_args: dict[tuple[str, ...], list[Choice]] = defaultdict(list)
     for choice in plan.chosen:
-        run = collection.run(choice.run)
-        resources = project.defaults.merged(collection.resources_for(run)).with_overrides(choice.overrides)
-        by_args[tuple(resources.sbatch_args())].append(choice)
+        by_args[tuple(choice.resources.sbatch_args())].append(choice)
     limit = project.max_array_size
     for args, choices in by_args.items():
         for i in range(0, len(choices), limit):
@@ -219,9 +221,11 @@ def submit(
 
     git = _git(project.root)
     source = relative_source(project, collection)
-    notify_failures = _notify_failures(project)
     scripts = project.scripts_dir / collection.name
     sbatch_out = project.log_dir / collection.name / "_sbatch"
+    if any(ch.isspace() for ch in str(sbatch_out.resolve())):
+        # #SBATCH lines are not parsed like shell words, so a space would cut the --output path.
+        raise DefinitionError(f"The log folder {project.log_dir} contains a space; set [paths] log_dir to a path without one.")
     def one(group: Group) -> None:
         if report.stopped:
             group.outcome = "stopped"
@@ -238,7 +242,8 @@ def submit(
             details = {
                 "reason": choice.reason,
                 "source": source,
-                "overrides": dict(choice.overrides),
+                "resources": choice.resources.to_dict(),
+                "resume": choice.resume,
                 "params": run.params,
                 "spec_hash": collection.spec_hash(run),
                 "command": command,
@@ -250,7 +255,7 @@ def submit(
                 "cluster": os.environ.get("SLURM_CLUSTER_NAME"),
             }
             if claim_attempt(store, run.id, n, token, group.index, details, now=now()):
-                won.append((choice, Task(len(won), run.id, n, command, log, results_abs, bool(choice.overrides.get("resume")))))
+                won.append((choice, Task(len(won), run.id, n, command, log, results_abs, choice.resume)))
             else:
                 report.lost.append(run.id)
         group.choices = [c for c, _ in won]
@@ -266,13 +271,17 @@ def submit(
             render_script(
                 collection, token=token, group=group.index, sbatch_args=group.sbatch_args,
                 state_dir=store.folder.resolve(), tasks_file=tasks_file.resolve(),
-                sbatch_output_dir=sbatch_out.resolve(), project_root=project.root, notify_failures=notify_failures,
+                sbatch_output_dir=sbatch_out.resolve(), project_root=project.root,
             )
         )
-        publish_manifest(
+        if not publish_manifest(
             store, token, group.index, [f"{t.run}~a{t.attempt}" for t in tasks], collection=collection.name,
             details={"script": str(script), "tasks_file": str(tasks_file), "sbatch_args": group.sbatch_args, "source": source}, now=now(),
-        )
+        ):
+            # The manifest could not be written (or a stale one has this name): recovery voids
+            # the claimed attempts later; nothing is submitted.
+            group.outcome, group.message = "lost", "could not record the submission group"
+            return
         sbatch_out.mkdir(parents=True, exist_ok=True)
         if group_bind(store, token, group.index) is not None:
             group.outcome, group.message = "voided", "recovery voided this group before sbatch"
@@ -309,4 +318,13 @@ def submit(
         one(group)
         if on_group:
             on_group(group)
+    submitted = [g.array_id for g in report.groups if g.outcome == "submitted" and g.array_id]
+    if finalize and submitted:
+        from .finalizer import submit_finalizer, wanted
+
+        if wanted(project):
+            try:
+                report.finalizer = submit_finalizer(project, collection, backend, submitted, token)
+            except BackendError as exc:
+                report.finalizer_error = str(exc)
     return report

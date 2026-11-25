@@ -12,7 +12,6 @@ from slurmkit.finalizer import finalizer_name, run_finalizer
 from slurmkit.project import Project
 from slurmkit.store import Store
 from slurmkit.tracker import refresh
-from slurmkit.submit import done_checker
 from slurmkit.workspace import resolve
 
 TRAIN = textwrap.dedent(
@@ -45,7 +44,6 @@ DEFINITION = textwrap.dedent(
         runs=[Run("a", {"mode": "ok"}), Run("b", {"mode": "fail"}), Run("c", {"mode": "ok", "sleep": SLEEP})],
         done="final.json",
         metrics="metrics.json",
-        retry={"error": {"mem": "x2"}},
         resources=Resources(mem="1G"),
     )
     """
@@ -63,7 +61,7 @@ def backend(monkeypatch):
 @pytest.fixture
 def proj(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["init", "--yes", "--account", "lab"]) == 0
+    assert cli.main(["init", "--account", "lab"]) == 0
     (tmp_path / "train.py").write_text(TRAIN)
     (tmp_path / "exp").mkdir()
     (tmp_path / "exp" / "collection.py").write_text(DEFINITION.replace("SLEEP", "0"))
@@ -83,28 +81,28 @@ def jrun(capsys, *argv):
 
 def test_init_writes_config_and_gitignore(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["init", "--yes", "--account", "lab", "--partition", "day"]) == 0
+    assert cli.main(["init", "--account", "lab", "--partition", "day"]) == 0
     config = (tmp_path / ".slurmkit" / "config.toml").read_text()
     assert 'account = "lab"' in config and 'partition = "day"' in config
     assert "state/" in (tmp_path / ".slurmkit" / ".gitignore").read_text()
     assert Project.at(tmp_path).defaults.partition == "day"
-    code, _, err = run(capsys, "init", "--yes")
+    code, _, err = run(capsys, "init")
     assert code == 1 and "already exists" in err and len(err.strip().splitlines()) == 1
-    assert cli.main(["init", "--yes", "--force"]) == 0
+    assert cli.main(["init", "--force"]) == 0
 
 
 def test_new_writes_a_definition_that_plans(proj, backend, capsys):
     assert cli.main(["new", "exp2"]) == 0
     capsys.readouterr()
-    code, data, _ = jrun(capsys, "plan", "exp2/collection.py")
+    code, data, _ = jrun(capsys, "submit", "exp2/collection.py", "--dry-run")
     assert code == 0 and data[0]["collection"] == "exp2" and len(data[0]["submit"]) == 4
 
 
-def test_plan_submit_status_show_results_logs_resubmit(proj, backend, capsys):
-    code, data, _ = jrun(capsys, "plan", "exp/collection.py")
+def test_submit_status_show_results_logs_resubmit(proj, backend, capsys):
+    code, data, _ = jrun(capsys, "submit", "exp/collection.py", "--dry-run")
     assert [s["run"] for s in data[0]["submit"]] == ["a", "b", "c"]
     assert data[0]["groups"][0]["sbatch_args"] == ["--account=lab", "--mem=1G"]
-    assert not (proj / ".slurmkit" / "state" / "demo").exists()  # plan writes nothing
+    assert not (proj / ".slurmkit" / "state" / "demo").exists()  # a dry run writes nothing
 
     code, out, _ = run(capsys, "submit", "exp/collection.py")
     assert code == 0 and "submitted array" in out and "submitted 3 run(s)" in out
@@ -140,12 +138,15 @@ def test_plan_submit_status_show_results_logs_resubmit(proj, backend, capsys):
 
     # Nothing new to submit.
     code, out, _ = run(capsys, "submit", "exp/collection.py")
-    assert "nothing to submit" in out and "failed (error); use resubmit" in out
-    code, out, _ = run(capsys, "resubmit", "demo", "--failed", "--resume", "--dry-run")
+    assert "nothing to submit" in out and "error; use resubmit" in out
+    code, out, _ = run(capsys, "resubmit", "demo", "--status", "failed", "--resume", "--dry-run")
     assert code == 0 and "would resubmit 1" in out and "1 marked resuming" in out and "b" in out.splitlines()[-1]
+    # The selectors combine: a and b named, but only b failed.
+    code, data, _ = jrun(capsys, "resubmit", "demo", "--runs", "a,b", "--status", "failed", "--dry-run")
+    assert [s["run"] for s in data["submit"]] == ["b"]
 
-    code, data, _ = jrun(capsys, "resubmit", "demo", "--cause", "error", "--set", "time=00:10:00")
-    assert [(s["run"], s["attempt"], s["overrides"]) for s in data["submit"]] == [("b", 2, {"mem": "x2", "time": "00:10:00"})]
+    code, data, _ = jrun(capsys, "resubmit", "demo", "--status", "error", "--set", "mem=2G", "time=00:10:00")
+    assert [(s["run"], s["attempt"], s["resume"]) for s in data["submit"]] == [("b", 2, False)]
     assert data["groups"][0]["sbatch_args"] == ["--account=lab", "--time=00:10:00", "--mem=2G"]
     backend.wait()
     code, data, _ = jrun(capsys, "status", "demo")
@@ -157,8 +158,14 @@ def test_usage_and_target_errors(proj, backend, capsys):
     assert code == 1 and "No collection 'nope'" in err
     code, _, err = run(capsys, "resubmit", "exp/collection.py")
     assert code == 1 and "Say what to resubmit" in err
-    code, _, err = run(capsys, "resubmit", "exp/collection.py", "--failed", "--set", "colour=red")
+    code, _, err = run(capsys, "resubmit", "exp/collection.py", "--status", "failed", "--set", "colour=red")
     assert code == 1 and "unknown key 'colour'" in err
+    code, _, err = run(capsys, "resubmit", "exp/collection.py", "--status", "failed", "--set", "mem=x2")
+    assert code == 1 and "absolute" in err and "scaled" in err
+    code, _, err = run(capsys, "resubmit", "exp/collection.py", "--status", "faild")
+    assert code == 1 and "Unknown status(es) faild" in err
+    code, _, err = run(capsys, "show", "exp/collection.py", "--runs", "zz")
+    assert code == 1 and "no run(s) zz" in err
     with pytest.raises(SystemExit) as exc:
         cli.main(["show"])
     assert exc.value.code == 2
@@ -191,71 +198,68 @@ def write_routes(proj, out, extra=""):
     config.write_text(config.read_text() + extra + f'\n[[notify.routes]]\ntype = "command"\ncommand = "cat >> {out}"\n')
 
 
-def test_job_failed_from_the_wrapper_and_final_from_the_finalizer(proj, backend, capsys):
+def test_the_finalizer_sends_one_summary_per_submission(proj, backend, capsys):
     out = proj / "messages.txt"
     write_routes(proj, out)
     code, data, _ = jrun(capsys, "submit", "exp/collection.py")
+    token = data[0]["token"]
     assert data[0]["finalizer"] is not None
     backend.wait(60)
-    text = out.read_text()
-    assert text.count("slurmkit: demo/b failed (exit 3; attempt 1)") == 1 and "boom" in text  # sent by the job, with the log tail
-    # The finalizer job ran its command (here it cannot ask the in-process scheduler, so it reports and exits).
+    # The finalizer job ran its command; here it has no scheduler to ask, so it sends nothing.
     final_out = list((proj / ".slurmkit" / "logs" / "demo" / "_sbatch").glob("final-*.out"))
-    assert final_out and "slurmkit finalizer demo:" in final_out[0].read_text()
-    # What the finalizer does once it can see the scheduler:
-    project = Project.at(proj)
-    c = resolve(project, "demo")[0]
-    snap = refresh(c, Store(project.collection_state("demo")), backend, done_exists=done_checker(project, c))
-    assert run_finalizer(project, snap, backend).startswith("final summary: sent")
-    assert run_finalizer(project, snap, backend) == "final summary: already sent"
-    assert "slurmkit: demo finished, 2 ok, 1 not ok" in out.read_text()
-    code, data, _ = jrun(capsys, "status", "demo")
-    assert data["notification_errors"] == 0 and len(data["notifications"]) == 2
-
-
-def test_finalizer_waits_for_active_runs(proj, backend):
-    out = proj / "messages.txt"
-    write_routes(proj, out)
-    (proj / "exp" / "collection.py").write_text(DEFINITION.replace("SLEEP", "30"))
-    assert cli.main(["submit", "exp/collection.py", "--runs", "c"]) == 0
-    project = Project.at(proj)
-    c = resolve(project, "demo")[0]
-    snap = refresh(c, Store(project.collection_state("demo")), backend)
-    report = run_finalizer(project, snap, backend)
-    # The submit's own finalizer is pending, so no second one is submitted.
-    assert report == "1 runs still active; another finalizer is waiting"
-    names = [a.job_name for a in backend.arrays.values()]
-    assert names.count(finalizer_name("demo")) == 1
-    backend.cancel([a for a in backend.arrays if backend.arrays[a].job_name == finalizer_name("demo")])
-    report = run_finalizer(project, snap, backend)
-    assert report.startswith("1 runs still active; submitted finalizer")
-    new = [a for a in backend.arrays.values() if a.job_name == finalizer_name("demo") and a.after]
-    assert new and new[-1].after == (snap.runs["c"].job_id.split("_")[0],)
-    cli.main(["cancel", "demo", "--yes"])
-    backend.wait(30)
-
-
-def test_login_mode_sends_from_commands(proj, backend, capsys):
-    out = proj / "messages.txt"
-    write_routes(proj, out, extra='\n[notify]\nfrom = "login"\n')
-    code, data, _ = jrun(capsys, "submit", "exp/collection.py")
-    assert data[0]["finalizer"] is None  # commands send instead
-    backend.wait()
-    script = next((proj / ".slurmkit" / "scripts" / "demo").glob("*.g0.sh")).read_text()
-    assert "SK_NOTIFY=0" in script
+    assert final_out and "SLURM commands not found here; summary not sent" in final_out[0].read_text()
     assert not out.exists()
-    code, _, err = run(capsys, "status", "demo")
+    # What the finalizer does where it can see the scheduler:
+    project = Project.at(proj)
+    c = resolve(project, "demo")[0]
+    assert run_finalizer(project, c, token, backend).startswith("summary of 3 run(s): {'command1': 'sent'}")
+    assert run_finalizer(project, c, token, backend) == "summary already sent"
     text = out.read_text()
-    assert "demo/b failed" in text and "demo finished" in text
-    run(capsys, "status", "demo")
-    assert out.read_text() == text  # sent once
+    assert "slurmkit: demo submission ended, 2 ok, 1 error" in text and "--status error" in text
+    code, data, _ = jrun(capsys, "status", "demo")
+    assert data["notification_errors"] == 0 and len(data["notifications"]) == 1
+
+
+def test_the_finalizer_waits_for_final_states(proj, fake, capsys):
+    out = _message_route(proj)
+    code, data, _ = jrun(capsys, "submit", "exp/collection.py")
+    token = data[0]["token"]
+    runs = [j for j in fake.pending_tasks() if not j.startswith(str(data[0]["finalizer"]))]
+    for j in runs:
+        fake.start(j)
+    fake.fail_queries = True  # the scheduler does not answer at first
+    calls = []
+
+    def later(seconds):  # time passes: the scheduler answers and the jobs end
+        calls.append(seconds)
+        fake.fail_queries = False
+        for j in runs:
+            fake.finish(j)
+
+    project = Project.at(proj)
+    c = resolve(project, "demo")[0]
+    report = run_finalizer(project, c, token, fake, sleep=later)
+    assert calls == [30.0] and report.startswith("summary of 3 run(s)")
+    assert "demo submission ended, 3 no_result" in out.read_text()  # the fake jobs write no done file
+
+
+def test_the_finalizer_gives_up_waiting(proj, fake, capsys):
+    out = _message_route(proj)
+    code, data, _ = jrun(capsys, "submit", "exp/collection.py")
+    fake.fail_queries = True
+    project = Project.at(proj)
+    c = resolve(project, "demo")[0]
+    now = [0.0]
+    report = run_finalizer(project, c, data[0]["token"], fake, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert report.startswith("summary of 3 run(s)") and now[0] >= 600
+    assert "SLURM did not answer" in out.read_text()
 
 
 def test_notify_routes_and_test(proj, capsys):
     out = proj / "messages.txt"
     write_routes(proj, out)
     code, data, _ = jrun(capsys, "notify", "routes")
-    assert data["mode"] == "job" and data["routes"][0]["type"] == "command"
+    assert data["routes"][0]["type"] == "command"
     code, out_text, _ = run(capsys, "notify", "test")
     assert code == 0 and "sent" in out_text and "test notification" in out.read_text()
 
@@ -271,7 +275,7 @@ def test_doctor_runs_without_slurm(proj, capsys):
 
 def test_definition_file_shadowing_a_stdlib_module_is_flagged(proj, backend, capsys):
     (proj / "exp" / "json.py").write_text((proj / "exp" / "collection.py").read_text())
-    code, _, err = run(capsys, "plan", "exp/json.py")
+    code, _, err = run(capsys, "submit", "exp/json.py", "--dry-run")
     assert code == 0 and "shadows Python's json module" in err
 
 
@@ -300,45 +304,14 @@ def _message_route(proj, extra=""):
     return out
 
 
-def test_no_final_summary_while_the_scheduler_does_not_answer_login_mode(proj, fake, capsys):
-    out = _message_route(proj, '\n[notify]\nfrom = "login"\n')
-    assert cli.main(["submit", "exp/collection.py"]) == 0
-    for j in fake.pending_tasks():
-        fake.start(j)
-    fake.fail_queries = True  # runs are running, but squeue/sacct fail: they fold to unknown
-    cli.main(["status", "demo"])
-    assert not out.exists() or "finished" not in out.read_text()
-    fake.fail_queries = False
-    for j in fake.running_tasks():
-        fake.finish(j)
-    cli.main(["status", "demo"])
-    assert out.read_text().count("demo finished") == 1  # the real summary, once
-
-
-def test_finalizer_waits_when_the_scheduler_does_not_answer(proj, fake, capsys):
-    out = _message_route(proj)
-    assert cli.main(["submit", "exp/collection.py"]) == 0
-    finals = {a for a, arr in fake.arrays.items() if arr.job_name.endswith(".final")}
-    for j in fake.pending_tasks():
-        if j.split("_")[0] not in finals:
-            fake.start(j)
-    fake.fail_queries = True
-    project = Project.at(proj)
-    c = resolve(project, "demo")[0]
-    snap = refresh(c, Store(project.collection_state("demo")), fake)
-    fake.fail_queries = False  # the finalizer itself can still look up and submit
-    report = run_finalizer(project, snap, fake)
-    assert report.startswith("the scheduler did not answer;") and not out.exists()
-
-
 def test_path_name_in_a_folder_with_a_colon(tmp_path, monkeypatch, capsys):
     root = tmp_path / "run:2026"
     root.mkdir()
     monkeypatch.chdir(root)
-    assert cli.main(["init", "--yes"]) == 0
+    assert cli.main(["init"]) == 0
     (root / "c.py").write_text(DEFINITION.replace("SLEEP", "0"))
-    assert cli.main(["plan", str(root / "c.py")]) == 0
-    assert cli.main(["plan", f"{root / 'c.py'}:demo"]) == 0  # what every finalizer passes
+    assert cli.main(["submit", str(root / "c.py"), "--dry-run"]) == 0
+    assert cli.main(["submit", f"{root / 'c.py'}:demo", "--dry-run"]) == 0  # what every finalizer passes
 
 
 def test_each_definition_imports_its_own_helpers(proj, fake, capsys):
@@ -358,8 +331,7 @@ def test_each_definition_imports_its_own_helpers(proj, fake, capsys):
     assert data["one"]["runs"] == 1 and data["two"]["runs"] == 3
 
 
-def test_runs_removed_from_the_definition_are_still_cancelled_and_awaited(proj, fake, capsys):
-    out = _message_route(proj, '\n[notify]\nfrom = "login"\n')
+def test_runs_removed_from_the_definition_are_still_cancelled(proj, fake, capsys):
     assert cli.main(["submit", "exp/collection.py"]) == 0
     for j in fake.pending_tasks():
         fake.start(j)
@@ -367,8 +339,6 @@ def test_runs_removed_from_the_definition_are_still_cancelled_and_awaited(proj, 
     # Remove b and c from the definition while they run.
     (proj / "exp" / "collection.py").write_text(DEFINITION.replace("SLEEP", "0").replace(
         ', Run("b", {"mode": "fail"}), Run("c", {"mode": "ok", "sleep": 0})', ""))
-    cli.main(["status", "demo"])
-    assert not out.exists()  # a is done, but b and c still run: no final summary
     capsys.readouterr()
     code, data, _ = jrun(capsys, "cancel", "demo", "--yes")
     assert code == 0 and len(data["cancelled"]) == 2 and not fake.running_tasks()
@@ -389,9 +359,57 @@ def test_dry_runs_record_nothing_and_doctor_runs_are_not_listed(proj, fake, caps
     state = proj / ".slurmkit" / "state" / "demo"
     before = sorted(p.name for p in state.iterdir())
     assert cli.main(["submit", "exp/collection.py", "--dry-run"]) == 0
-    assert cli.main(["resubmit", "demo", "--failed", "--dry-run"]) == 0
+    assert cli.main(["resubmit", "demo", "--status", "failed", "--dry-run"]) == 0
     assert sorted(p.name for p in state.iterdir()) == before  # no obs facts, no recovery
     (proj / ".slurmkit" / "state" / "_doctor").mkdir()
     capsys.readouterr()
     code, data, _ = jrun(capsys, "status")
     assert [d["collection"] for d in data] == ["demo"]
+
+
+def test_a_second_file_cannot_take_a_collection_name(proj, fake, capsys):
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    (proj / "exp2").mkdir()
+    (proj / "exp2" / "collection.py").write_text((proj / "exp" / "collection.py").read_text())
+    capsys.readouterr()
+    code, _, err = run(capsys, "submit", "exp2/collection.py", "--dry-run")
+    assert code == 1 and "already defined in" in err and "exp/collection.py" in err
+    # A move is fine: once the old file is gone, the new one takes over.
+    (proj / "exp" / "collection.py").unlink()
+    assert cli.main(["submit", "exp2/collection.py", "--dry-run"]) == 0
+
+
+def test_cancel_finds_a_group_bound_while_it_looked(proj, fake, capsys, monkeypatch):
+    from slurmkit import protocol
+    from slurmkit.protocol import bind_submitted, claim_attempt, publish_manifest
+
+    project = Project.at(proj)
+    store = Store(project.collection_state("demo"))
+    for i, r in enumerate("abc"):
+        assert claim_attempt(store, r, 1, "tokrace1", 0, {"spec_hash": "x"}, now=1e12)
+    assert publish_manifest(store, "tokrace1", 0, ["a~a1", "b~a1", "c~a1"], collection="demo", now=1e12)
+    array = fake.submit("s.sh", job_name="demo.tokrace1.g0", array="0-2")
+
+    def bound_first(store, token, group, reason):  # sbatch returned and bound just before the void
+        bind_submitted(store, token, group, array)
+        return False
+
+    monkeypatch.setattr(protocol, "void_group", bound_first)
+    code, data, _ = jrun(capsys, "cancel", "exp/collection.py", "--yes")
+    assert sorted(data["cancelled"]) == [f"{array}_{i}" for i in range(3)] and data["not_cancelled"] == []
+
+
+def test_load_with_no_runs_gives_an_empty_frame(proj, fake):
+    pd = pytest.importorskip("pandas")
+    (proj / "exp" / "empty.py").write_text("from slurmkit import Collection\nCOLLECTION = Collection(name='empty', command=['true'], runs=[])\n")
+    import slurmkit
+
+    df = slurmkit.load("exp/empty.py", backend=fake).frame()
+    assert len(df) == 0 and "status" in df.columns
+
+
+def test_a_log_folder_with_a_space_is_refused(proj, fake, capsys):
+    cfg = proj / ".slurmkit" / "config.toml"
+    cfg.write_text(cfg.read_text().replace("[paths]\n", f'[paths]\nlog_dir = "{proj}/my logs"\n'))
+    code, _, err = run(capsys, "submit", "exp/collection.py")
+    assert code == 1 and "contains a space" in err

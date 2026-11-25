@@ -16,7 +16,7 @@ from .load import load_collections
 from .project import Project
 from .store import Store
 
-__all__ = ["collection_names", "definition_source", "relative_source", "resolve"]
+__all__ = ["check_source", "collection_names", "definition_source", "relative_source", "resolve"]
 
 
 DOCTOR_COLLECTION = "_doctor"  # `doctor --job`'s test runs: not a user collection
@@ -59,6 +59,27 @@ def definition_source(project: Project, name: str) -> Path | None:
     return project.resolve(best[1])
 
 
+def check_source(project: Project, collection: Collection) -> None:
+    """Refuse to submit ``collection`` from a second file while the file its state records still
+    defines a collection of that name (their runs would share one state folder). A recorded file
+    that is gone, or no longer defines the name, means the definition moved: that is allowed."""
+    if not collection.source:
+        return
+    recorded = definition_source(project, collection.name)
+    here = Path(collection.source).resolve()
+    if recorded is None or recorded.resolve() == here or not recorded.is_file():
+        return
+    try:
+        names = {c.name for c in load_collections(recorded)}
+    except DefinitionError:
+        return  # the old file no longer loads: treat it as moved
+    if collection.name in names:
+        raise DefinitionError(
+            f"Collection {collection.name!r} is already defined in {recorded}, "
+            f"and {here} defines it too; they would share one state folder. Rename one of them "
+            "(or delete or rename it in the old file if the definition moved).")
+
+
 def _looks_like_path(target: str) -> bool:
     return target.endswith(".py") or os.sep in target or Path(target).is_file()
 
@@ -76,6 +97,8 @@ def resolve(project: Project, target: str, *, many: bool = False) -> list[Collec
         if len(found) > 1 and not many:
             names = ", ".join(c.name for c in found)
             raise DefinitionError(f"{path_part} defines several collections ({names}); add :NAME, e.g. {path_part}:{found[0].name}.")
+        for c in found:
+            check_source(project, c)
         return found
     name = target
     source = definition_source(project, name)

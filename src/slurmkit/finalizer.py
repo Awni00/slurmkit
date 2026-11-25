@@ -1,31 +1,28 @@
-"""The finalizer: a tiny job that runs after a submission's arrays and sends the ``final`` summary.
+"""The finalizer: a tiny job that runs after a submission's arrays and sends its summary.
 
-``submit`` adds one per call (``--dependency=afterany:<array ids>``, job name
-``<collection>.final``) when a route wants ``final`` and notifications are sent from jobs.
-When it runs, it folds the collection:
-
-- every latest attempt ended: claim ``@notify~final~<epoch>`` and send the summary (once);
-- some are still active (an earlier or later submission): exit, unless no other finalizer of
-  this collection is pending, in which case submit a new one that waits for the active arrays.
-
+``submit`` adds one per submission when a notification route is set
+(``--dependency=afterany:<array ids>``, job name ``<collection>.final``). When it runs, it folds
+the collection until the submission's runs have all ended (accounting can lag the end of a job
+by a few seconds), for at most :data:`WAIT` seconds, then sends the summary of those runs once.
 Finalizers are never cancelled (``slurmkit cancel`` leaves them, so the summary still arrives).
 """
 
 from __future__ import annotations
 
-import os
 import shlex
 import sys
 import time
 from pathlib import Path
 from typing import Sequence
 
-from .backend.base import Backend, BackendError
+from .backend.base import Backend
 from .define import Collection, Resources
-from .fold import Snapshot
 from .project import ConfigError, Project
 
 __all__ = ["finalizer_name", "finalizer_resources", "run_finalizer", "submit_finalizer", "wanted"]
+
+WAIT = 600.0  # seconds a finalizer waits for its runs' final states before it sends anyway
+POLL = 30.0
 
 
 def finalizer_name(collection: str) -> str:
@@ -36,7 +33,7 @@ def wanted(project: Project) -> bool:
     from . import notify
 
     setting = (project.config.get("submit") or {}).get("finalizer", True)
-    return setting is not False and notify.mode(project) == "job" and bool(notify.routes(project, "final"))
+    return setting is not False and bool(notify.routes(project))
 
 
 def finalizer_resources(project: Project, collection: Collection) -> Resources:
@@ -54,7 +51,7 @@ def finalizer_resources(project: Project, collection: Collection) -> Resources:
     return base.merged(override)
 
 
-def _script(project: Project, collection: Collection, args: Sequence[str]) -> Path:
+def _script(project: Project, collection: Collection, args: Sequence[str], token: str) -> Path:
     out_dir = (project.log_dir / collection.name / "_sbatch").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     target = f"{Path(collection.source).resolve()}:{collection.name}" if collection.source else collection.name
@@ -66,61 +63,45 @@ def _script(project: Project, collection: Collection, args: Sequence[str]) -> Pa
         *[f"#SBATCH {a}" for a in args],
         "",
         f"cd {shlex.quote(str(project.root))} || exit 1",
-        f"exec {shlex.quote(sys.executable)} -m slurmkit notify final {shlex.quote(target)} --finalizer",
+        f"exec {shlex.quote(sys.executable)} -m slurmkit notify final {shlex.quote(target)} --token {shlex.quote(token)}",
         "",
     ]
     scripts = project.scripts_dir / collection.name
     scripts.mkdir(parents=True, exist_ok=True)
-    path = scripts / f"final-{int(time.time() * 1000)}-{os.getpid()}.sh"
+    path = scripts / f"{token}.final.sh"
     path.write_text("\n".join(lines))
     return path
 
 
-def submit_finalizer(project: Project, collection: Collection, backend: Backend, array_ids: Sequence[str], *, begin_later: bool = False) -> str:
-    """Submit a finalizer that waits for ``array_ids`` (and/or 10 minutes). Returns its job id."""
+def submit_finalizer(project: Project, collection: Collection, backend: Backend, array_ids: Sequence[str], token: str) -> str:
+    """Submit the finalizer of submission ``token``, waiting for ``array_ids``. Returns its job id."""
     args = finalizer_resources(project, collection).sbatch_args()
     ids = sorted({str(a).split("_")[0] for a in array_ids if a}, key=lambda x: int(x) if x.isdigit() else 0)
-    if ids:
-        args.append("--dependency=afterany:" + ":".join(ids))
-    if begin_later or not ids:
-        args.append("--begin=now+600")
-    script = _script(project, collection, args)
+    args.append("--dependency=afterany:" + ":".join(ids))
+    script = _script(project, collection, args, token)
     return backend.submit(str(script), job_name=finalizer_name(collection.name), array="0-0")
 
 
-def _other_finalizer_pending(collection: Collection, backend: Backend, me: str | None) -> bool:
-    ids = [i for i in backend.find(finalizer_name(collection.name), time.time() - 30 * 86400) if i != me]
-    if not ids:
-        return False
-    records = backend.query([f"{i}_0" for i in ids], [])
-    return any(r.live and r.state == "PENDING" for r in records.values())
-
-
-def run_finalizer(project: Project, snapshot: Snapshot, backend: Backend | None) -> str:
+def run_finalizer(project: Project, collection: Collection, token: str, backend: Backend | None, *,
+                  wait: float = WAIT, poll: float = POLL, sleep=time.sleep, clock=time.time) -> str:
     """What the finalizer job does. Returns a one-line report (printed to its output file)."""
     from . import notify
     from .store import Store
+    from .tracker import refresh
 
-    store = Store(project.collection_state(snapshot.collection.name))
-    if notify.finished(snapshot):
-        result, outcome = notify.send_final(project, snapshot, store)
-        return f"final summary: {result}" + (f" {outcome}" if outcome else "")
-    active = [st for st in snapshot.runs.values() if st.attempt is not None and st.active]
-    if not snapshot.scheduler_ok:
-        return _again(project, snapshot, backend, [], "the scheduler did not answer")
-    return _again(project, snapshot, backend, active, f"{len(active)} runs still active")
-
-
-def _again(project: Project, snapshot: Snapshot, backend: Backend | None, active: list, why: str) -> str:
-    """Leave the summary to a later finalizer: one waiting on ``active``, or one in 10 minutes."""
     if backend is None:
-        return f"{why}; no scheduler to resubmit the finalizer"
-    me = os.environ.get("SLURM_ARRAY_JOB_ID") or os.environ.get("SLURM_JOB_ID")
-    try:
-        if _other_finalizer_pending(snapshot.collection, backend, me):
-            return f"{why}; another finalizer is waiting"
-        ids = [st.job_id for st in active if st.job_id]
-        job = submit_finalizer(project, snapshot.collection, backend, ids, begin_later=any(st.job_id is None for st in active))
-    except BackendError as exc:
-        return f"{why}; could not submit a new finalizer: {exc}"
-    return f"{why}; submitted finalizer {job}"
+        return f"SLURM commands not found here; summary not sent (`slurmkit notify final {collection.name}` sends one)"
+    store = Store(project.collection_state(collection.name))
+    deadline = clock() + wait
+    while True:
+        snap = refresh(collection, store, backend)
+        mine = [st for st in snap.runs.values() if (st.intent or {}).get("token") == token]
+        if snap.scheduler_ok and not any(st.active for st in mine):
+            break
+        if clock() >= deadline:
+            break
+        sleep(poll)
+    outcome = notify.send_summary(project, snap, store, token)
+    if outcome is None:
+        return "summary already sent"
+    return f"summary of {len(mine)} run(s): {outcome}"

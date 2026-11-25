@@ -139,7 +139,7 @@ def _checks(project: Project | None) -> list[Check]:
                 add("notifications", "info", f"no routes (add [[notify.routes]] to {notify.user_config_path()})")
             else:
                 add("notifications", "warn" if unset else "ok",
-                    f"{len(found)} route(s), sent from {notify.mode(project)}"
+                    f"{len(found)} route(s); each submission's finalizer job sends its summary"
                     + (f"; environment variable not set for: {', '.join(unset)}" if unset else "")
                     + " (`slurmkit notify test` sends a test message)")
         except ConfigError as exc:

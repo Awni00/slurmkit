@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import time
-from typing import Callable
-
 from .backend.base import Backend, BackendError, JobRecord
 from .define import Collection
 from .fold import RECOVERY_DELAY, FactIndex, Snapshot, fold, index_facts, jobs_to_query
@@ -30,7 +28,6 @@ def refresh(
     backend: Backend | None,
     *,
     now: float | None = None,
-    done_exists: Callable[[str], bool] | None = None,
     write: bool = True,
     delay: float = RECOVERY_DELAY,
 ) -> Snapshot:
@@ -42,11 +39,10 @@ def refresh(
     answered and did not know it.
     """
     now = time.time() if now is None else now
-    done_files = [r.id for r in collection.runs if done_exists and done_exists(r.id)]
     messages: list[str] = []
     index = index_facts(store)
     records, error = _query(collection, index, backend, now, delay)
-    snap = fold(collection, index, records, now, done_files=done_files, delay=delay)
+    snap = fold(collection, index, records, now, delay=delay)
     if write and (snap.recovery or snap.to_publish):
         before = len(store.names())
         messages = recover(store, backend if records is not None else None, snap.recovery)
@@ -54,7 +50,7 @@ def refresh(
         if len(store.names()) != before:
             index = index_facts(store)
             records, error = _query(collection, index, backend, now, delay)
-            snap = fold(collection, index, records, now, done_files=done_files, delay=delay)
+            snap = fold(collection, index, records, now, delay=delay)
     snap.warnings.extend(messages)
     if error:
         snap.warnings.append(f"scheduler unavailable: {error}")
