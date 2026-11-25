@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .project import ConfigError, Project, find_root
+from .workspace import DOCTOR_COLLECTION
 
 __all__ = ["Check", "run_doctor"]
 
@@ -157,7 +158,7 @@ def _job_check(project: Project, timeout: int) -> list[Check]:
 
     run_id = f"check-{time.strftime('%Y%m%d-%H%M%S')}"
     c = Collection(
-        name="_doctor",
+        name=DOCTOR_COLLECTION,
         command="hostname; echo slurmkit-doctor-ok",
         runs=[Run(run_id)],
         resources=Resources(time="00:05:00", mem="500M", cpus=1, gpus=None),

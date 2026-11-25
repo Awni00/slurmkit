@@ -329,3 +329,69 @@ def test_finalizer_waits_when_the_scheduler_does_not_answer(proj, fake, capsys):
     fake.fail_queries = False  # the finalizer itself can still look up and submit
     report = run_finalizer(project, snap, fake)
     assert report.startswith("the scheduler did not answer;") and not out.exists()
+
+
+def test_path_name_in_a_folder_with_a_colon(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "run:2026"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    assert cli.main(["init", "--yes"]) == 0
+    (root / "c.py").write_text(DEFINITION.replace("SLEEP", "0"))
+    assert cli.main(["plan", str(root / "c.py")]) == 0
+    assert cli.main(["plan", f"{root / 'c.py'}:demo"]) == 0  # what every finalizer passes
+
+
+def test_each_definition_imports_its_own_helpers(proj, fake, capsys):
+    for name, n in (("one", 1), ("two", 3)):
+        d = proj / name
+        d.mkdir()
+        (d / "common.py").write_text(f"N = {n}\n")
+        (d / "c.py").write_text(textwrap.dedent(f"""
+            from slurmkit import Collection, Run
+            from common import N
+            COLLECTION = Collection(name="{name}", command="true", runs=[Run(f"r{{i}}") for i in range(N)])
+        """))
+        assert cli.main(["submit", f"{name}/c.py"]) == 0
+    capsys.readouterr()
+    cli.main(["status", "--json"])
+    data = {d["collection"]: d for d in json.loads(capsys.readouterr().out)}
+    assert data["one"]["runs"] == 1 and data["two"]["runs"] == 3
+
+
+def test_runs_removed_from_the_definition_are_still_cancelled_and_awaited(proj, fake, capsys):
+    out = _message_route(proj, '\n[notify]\nfrom = "login"\n')
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    for j in fake.pending_tasks():
+        fake.start(j)
+    fake.finish(fake.running_tasks()[0])  # run a ends; b and c keep running
+    # Remove b and c from the definition while they run.
+    (proj / "exp" / "collection.py").write_text(DEFINITION.replace("SLEEP", "0").replace(
+        ', Run("b", {"mode": "fail"}), Run("c", {"mode": "ok", "sleep": 0})', ""))
+    cli.main(["status", "demo"])
+    assert not out.exists()  # a is done, but b and c still run: no final summary
+    capsys.readouterr()
+    code, data, _ = jrun(capsys, "cancel", "demo", "--yes")
+    assert code == 0 and len(data["cancelled"]) == 2 and not fake.running_tasks()
+
+
+def test_cancel_refuses_when_slurm_does_not_answer(proj, fake, capsys):
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    fake.fail_queries = True
+    code, _, err = run(capsys, "cancel", "demo", "--yes")
+    assert code == 1 and "nothing was cancelled" in err
+
+
+def test_dry_runs_record_nothing_and_doctor_runs_are_not_listed(proj, fake, capsys):
+    assert cli.main(["submit", "exp/collection.py"]) == 0
+    for j in fake.pending_tasks():
+        fake.start(j)
+        fake.finish(j, "FAILED", 1)
+    state = proj / ".slurmkit" / "state" / "demo"
+    before = sorted(p.name for p in state.iterdir())
+    assert cli.main(["submit", "exp/collection.py", "--dry-run"]) == 0
+    assert cli.main(["resubmit", "demo", "--failed", "--dry-run"]) == 0
+    assert sorted(p.name for p in state.iterdir()) == before  # no obs facts, no recovery
+    (proj / ".slurmkit" / "state" / "_doctor").mkdir()
+    capsys.readouterr()
+    code, data, _ = jrun(capsys, "status")
+    assert [d["collection"] for d in data] == ["demo"]

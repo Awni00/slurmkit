@@ -19,11 +19,15 @@ from .store import Store
 __all__ = ["collection_names", "definition_source", "relative_source", "resolve"]
 
 
+DOCTOR_COLLECTION = "_doctor"  # `doctor --job`'s test runs: not a user collection
+
+
 def collection_names(project: Project) -> list[str]:
     """Collections that have state in this project."""
     if not project.state_dir.is_dir():
         return []
-    return sorted(p.name for p in project.state_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+    return sorted(p.name for p in project.state_dir.iterdir()
+                  if p.is_dir() and not p.name.startswith(".") and p.name != DOCTOR_COLLECTION)
 
 
 def relative_source(project: Project, collection: Collection) -> str | None:
@@ -61,7 +65,8 @@ def _looks_like_path(target: str) -> bool:
 
 def resolve(project: Project, target: str, *, many: bool = False) -> list[Collection]:
     """The collection(s) ``target`` names. ``many`` allows a file that defines several."""
-    path_part, _, name = target.partition(":") if ":" in target and not Path(target).exists() else (target, "", "")
+    # NAME never contains ":" or "/", so the last colon separates it (a folder may contain ":").
+    path_part, _, name = target.rpartition(":") if ":" in target and not Path(target).exists() else (target, "", "")
     if _looks_like_path(path_part):
         found = load_collections(path_part)
         if name:

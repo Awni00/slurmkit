@@ -356,7 +356,7 @@ def cmd_submit(args: argparse.Namespace, out: Out) -> int:
     datas = []
     for c in resolve(project, args.target, many=True):
         _check_file_name(c, out)
-        snap, _ = _fold(project, c, out)
+        snap, _ = _fold(project, c, out, write=not args.dry_run)  # a dry run records nothing
         plan = plan_new(snap, runs=_split(args.runs), include_done=args.include_done)
         report = submit(plan, project, make_backend(), dry_run=True) if plan.chosen else SubmitReport("")
         _print_plan(plan, report, out, "submit" if not args.dry_run else "would submit")
@@ -389,7 +389,7 @@ def cmd_resubmit(args: argparse.Namespace, out: Out) -> int:
         raise CommandError("Say what to resubmit: --cause timeout,oom | --failed | --changed | --runs a,b")
     project = _project()
     c = resolve(project, args.target)[0]
-    snap, _ = _fold(project, c, out)
+    snap, _ = _fold(project, c, out, write=not args.dry_run)  # a dry run records nothing
     plan = plan_resubmit(snap, runs=runs, causes=causes, failed=args.failed, changed=args.changed,
                          overrides=_parse_overrides(args.set, args.resume))
     report = submit(plan, project, make_backend(), dry_run=True) if plan.chosen else SubmitReport("")
@@ -612,11 +612,14 @@ def cmd_cancel(args: argparse.Namespace, out: Out) -> int:
     project = _project()
     c = resolve(project, args.target)[0]
     snap, store = _fold(project, c, out)
-    selected = set(_split(args.runs) or snap.runs)
-    unknown = selected - set(snap.runs)
+    if not snap.scheduler_ok:
+        raise CommandError("SLURM could not be asked which jobs are running; nothing was cancelled. Try again.")
+    every = {**snap.runs, **snap.orphan_runs}  # runs removed from the definition may still run
+    selected = set(_split(args.runs) or every)
+    unknown = selected - set(every)
     if unknown:
         raise CommandError(f"{c.name} has no run(s) {', '.join(sorted(unknown))}")
-    active = [st for st in snap.runs.values() if st.run in selected and st.active]
+    active = [st for st in every.values() if st.run in selected and st.active]
     if not active:
         out.print("Nothing to cancel: no selected run is queued or running.")
         out.emit({"cancelled": [], "voided": []})
@@ -625,7 +628,7 @@ def cmd_cancel(args: argparse.Namespace, out: Out) -> int:
     jobs = [st.job_id for st in active if st.job_id]
     # Runs still being submitted (no job bound yet): void their whole group, if every run in it is selected.
     groups: dict[tuple[str, int], list[str]] = {}
-    for st in snap.runs.values():
+    for st in every.values():
         intent = st.intent or {}
         if st.phase == "submitting" and intent.get("token") is not None:
             groups.setdefault((intent["token"], intent["group"]), []).append(st.run)

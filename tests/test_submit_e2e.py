@@ -302,3 +302,94 @@ def test_run_local_uses_the_wrapper_and_records_nothing(proj, capfd):
     assert not (proj.root / "results").exists()  # results went to the scratch folder
     status, _ = run_local(c, proj, "b")
     assert status == 3
+
+
+# --------------------------------------------------------------------------- the wrapper alone
+
+
+def _wrapper(tmp_path, command, setup=(), signal_before_end=None):
+    import os
+    import subprocess
+
+    c = Collection(name="c", command=command, runs=[Run("a")], setup=list(setup), signal_before_end=signal_before_end)
+    state = tmp_path / "state"
+    state.mkdir()
+    tasks = tmp_path / "t.sh"
+    tasks.write_text(render_tasks([Task(0, "a", 1, c.command_line(c.runs[0]), str(tmp_path / "a1.log"), str(tmp_path / "res"))]))
+    script = tmp_path / "s.sh"
+    script.write_text(render_script(c, token="abcd1234", group=0, sbatch_args=[], state_dir=state, tasks_file=tasks,
+                                    sbatch_output_dir=tmp_path, project_root=tmp_path))
+    env = {**os.environ, "SLURM_ARRAY_JOB_ID": "77", "SLURM_ARRAY_TASK_ID": "0"}
+    return subprocess.Popen(["bash", str(script)], env=env, start_new_session=True), state
+
+
+def _exit_facts(state):
+    return sorted(n for n in (p.name for p in state.iterdir()) if "~exit~" in n)
+
+
+def test_usr1_during_setup_is_passed_to_the_command(tmp_path):
+    import os
+    import signal
+
+    marker = tmp_path / "got_usr1"
+    cmd = f"trap 'touch {marker}; exit 0' USR1; sleep 5 & wait"
+    p, state = _wrapper(tmp_path, cmd, setup=[f"touch {tmp_path}/setup_started; sleep 2"], signal_before_end="10m")
+    wait_for_line(tmp_path / "a1.log", "=== slurmkit")
+    deadline = time.time() + 10
+    while not (tmp_path / "setup_started").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    os.kill(p.pid, signal.SIGUSR1)
+    assert p.wait(20) == 0
+    log = (tmp_path / "a1.log").read_text()
+    assert "received USR1" in log and "before the command started" in log and marker.exists()
+    assert _exit_facts(state) == ["a~a1~exit~r0~0"]
+
+
+def test_term_during_setup_does_not_start_the_command(tmp_path):
+    import os
+    import signal
+
+    p, state = _wrapper(tmp_path, f"touch {tmp_path}/command_ran", setup=[f"touch {tmp_path}/setup_started; sleep 2"])
+    deadline = time.time() + 10
+    while not (tmp_path / "setup_started").exists() and time.time() < deadline:
+        time.sleep(0.05)
+    os.kill(p.pid, signal.SIGTERM)
+    assert p.wait(20) == 143
+    assert not (tmp_path / "command_ran").exists() and "not starting the command" in (tmp_path / "a1.log").read_text()
+    body = json.loads((state / "a~a1~exit~r0~143").read_text())
+    assert body["signal"] == "TERM"
+
+
+def test_a_forwarded_term_stops_a_multi_command_line(tmp_path):
+    import os
+    import signal
+
+    p, state = _wrapper(tmp_path, f"echo first; sleep 30; touch {tmp_path}/second_ran")
+    wait_for_line(tmp_path / "a1.log", "first")
+    os.kill(p.pid, signal.SIGTERM)
+    status = p.wait(20)
+    assert not (tmp_path / "second_ran").exists()
+    assert status == 143 and _exit_facts(state) == ["a~a1~exit~r0~143"]
+
+
+def test_a_broken_command_fails_only_its_own_task(tmp_path):
+    import subprocess
+
+    tasks = tmp_path / "t.sh"
+    tasks.write_text(render_tasks([Task(0, "a", 1, "echo ok-a", "/x/a.log", None),
+                                   Task(1, "b", 1, "echo 'unbalanced", "/x/b.log", None),
+                                   Task(2, "c", 1, "case x in x) echo ok-c ;; esac", "/x/c.log", None)]))
+    def run(i):
+        return subprocess.run(["bash", "-c", f'. {tasks} && sk_task {i} && eval "$SK_COMMAND"'], capture_output=True, text=True)
+    assert run(0).stdout == "ok-a\n" and run(2).stdout == "ok-c\n"
+    assert run(1).returncode != 0
+
+
+def test_an_empty_command_is_a_definition_error():
+    from slurmkit.define import DefinitionError
+
+    c = Collection(name="c", command="{cmd}", runs=[Run("a", {"cmd": "  "})])
+    with pytest.raises(DefinitionError, match="command is empty"):
+        c.command_line(c.runs[0])
+    with pytest.raises(DefinitionError, match="format string"):
+        Collection(name="c", command="echo }", runs=[Run("a")]).command_line(Run("a"))

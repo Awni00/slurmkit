@@ -56,9 +56,9 @@ def render_tasks(tasks: Sequence[Task]) -> str:
             f"    {t.index})",
             f"      SK_RUN={q(t.run)}; SK_ATTEMPT={t.attempt}; SK_RESUMING={1 if t.resuming else 0}",
             f"      SK_LOG={q(t.log)}; SK_RESULTS={q(t.results or '')}",
-            "      sk_command() {",
-            t.command,
-            "      }",
+            # Quoted, and run with eval by the wrapper: a syntax error in one run's command then
+            # fails that task alone instead of breaking the file every task of the array sources.
+            f"      SK_COMMAND={q(t.command)}",
             "      ;;",
         ]
     lines += ["    *) return 1 ;;", "  esac", "}", ""]
@@ -181,26 +181,47 @@ sk_exit() {
 }
 sk_setup_failed() { echo "slurmkit: setup line $1 failed"; sk_exit setup; exit 1; }
 
-# 3. Setup (in this shell, so module loads and environment activation apply to the command).'''
-
-_BODY_END = r'''
-# 4. Run the command in its own process group. SLURM signals only this script, so forward TERM
-#    (time limit, cancel, requeue, preemption) and USR1 (--signal) once, then keep waiting so the
-#    command can finish a checkpoint.
-set -m
+# SLURM signals only this script, so forward TERM (time limit, cancel, requeue, preemption), USR1
+# (--signal) and INT to the command once, then keep waiting so it can finish a checkpoint. The traps
+# are set before setup: a signal that arrives before the command started (USR1 early on a short
+# job) is kept and acted on below, instead of killing this script with no exit fact.
+SK_CHILD=""
+SK_PENDING=""
 sk_forward() {
   SK_SIGNAL="$1"
+  if [ -z "$SK_CHILD" ]; then
+    SK_PENDING="$1"
+    echo "slurmkit: received $1 at $(date '+%Y-%m-%dT%H:%M:%S'), before the command started"
+    return
+  fi
   echo "slurmkit: received $1 at $(date '+%Y-%m-%dT%H:%M:%S'), forwarding to the command"
   kill -s "$1" -- "-$SK_CHILD" 2>/dev/null || kill -s "$1" "$SK_CHILD" 2>/dev/null
 }
 trap 'sk_forward TERM' TERM
 trap 'sk_forward USR1' USR1
 trap 'sk_forward INT' INT
-# The command runs in a subshell (it is a shell function). The subshell traps the signals with a
-# no-op so it keeps waiting for the command instead of dying first; trapped (not ignored) signals
-# reset to their defaults in the programs it starts, so the command sees them normally.
-( trap ':' TERM USR1 INT; sk_command ) </dev/null &
+
+# 3. Setup (in this shell, so module loads and environment activation apply to the command).'''
+
+_BODY_END = r'''
+# 4. Run the command in its own process group, unless TERM or INT came during setup (the job is
+#    ending: starting the command would only lose its work to SIGKILL).
+if [ "$SK_PENDING" = TERM ] || [ "$SK_PENDING" = INT ]; then
+  SK_STATUS=$((128 + $(kill -l "$SK_PENDING")))
+  echo "slurmkit: not starting the command"
+  sk_exit "$SK_STATUS"
+  exit "$SK_STATUS"
+fi
+set -m
+# The command runs in a subshell. That subshell traps the signals so it is not killed before the
+# command finishes its checkpoint: bash runs a trap only after the foreground command returns, and
+# this trap then exits with that command's status, so the rest of a multi-command line (a; b)
+# does not start. Trapped (not ignored) signals reset to their defaults in the programs the
+# subshell starts, so the command sees them normally.
+( trap 'exit $?' TERM USR1 INT; eval "$SK_COMMAND" ) </dev/null &
 SK_CHILD=$!
+# A signal that came during setup (USR1) or just before SK_CHILD was set goes to the command now.
+if [ -n "$SK_PENDING" ]; then SK_P="$SK_PENDING"; SK_PENDING=""; sk_forward "$SK_P"; fi
 while :; do
   wait "$SK_CHILD"; SK_STATUS=$?
   if [ "$SK_STATUS" -gt 128 ] && kill -0 "$SK_CHILD" 2>/dev/null; then continue; fi

@@ -67,10 +67,10 @@ class Job:
                 pass
 
     def _write_json(self, name: str, data: dict[str, Any]) -> Path:
-        self.results_dir.mkdir(parents=True, exist_ok=True)
-        path = self.results_dir / name
+        path = self.results_dir / name  # the name may include a subfolder (done="out/final.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {**data, "_slurmkit": {"run": self.run, "attempt": self.attempt, "restart": self.restart, "job": self.job_id}}
-        fd, tmp = tempfile.mkstemp(dir=self.results_dir, prefix=f".{name}.")
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
         with os.fdopen(fd, "w") as f:
             json.dump(payload, f, indent=1, sort_keys=True, default=str)
             f.flush()

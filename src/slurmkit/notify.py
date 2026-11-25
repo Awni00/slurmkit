@@ -104,9 +104,11 @@ class Route:
             return self.command or ""
         if self.url:
             return self.url
-        value = os.environ.get(self.url_env or "")
+        value = os.environ.get(self.url_env or "", "").strip()
         if not value:
             raise RuntimeError(f"environment variable {self.url_env} is not set")
+        if not _is_http(value):
+            raise RuntimeError(f"environment variable {self.url_env} does not hold an http(s):// URL")
         return value
 
     def describe(self) -> str:
@@ -114,10 +116,27 @@ class Route:
         return f"{self.name} ({self.type}: {where}; events: {', '.join(self.events)})"
 
 
+def _is_http(url: str) -> bool:
+    return url.startswith(("https://", "http://")) and not any(c.isspace() for c in url)
+
+
 def _redact(url: str) -> str:
-    """Webhook URLs are secrets: show only the host."""
-    head, _, rest = url.partition("://")
-    return f"{head}://{rest.split('/')[0]}/…" if rest else url
+    """Webhook URLs are secrets: show only the scheme and host."""
+    head, sep, rest = url.partition("://")
+    host = (rest if sep else head).split("/")[0]
+    return f"{head}://{host}/…" if sep else f"{host}/…"
+
+
+def _scrub(message: str, url: str) -> str:
+    """Remove a webhook URL, or its path (the secret part), from an error message."""
+    if not url:
+        return message
+    message = message.replace(url, _redact(url))
+    path = url.partition("://")[2].partition("/")[2]
+    for piece in (path, path.strip(), path.split()[0] if path.split() else ""):
+        if len(piece) >= 4:
+            message = message.replace(piece, "…")
+    return message
 
 
 def _parse_routes(table: Any, origin: str) -> list[Route]:
@@ -144,6 +163,8 @@ def _parse_routes(table: Any, origin: str) -> list[Route]:
                 raise ConfigError(f"{origin}: notify route {i + 1}: a command route needs command = \"...\".")
         elif bool(r.get("url")) == bool(r.get("url_env")):
             raise ConfigError(f"{origin}: notify route {i + 1}: give exactly one of url or url_env.")
+        elif r.get("url") and not _is_http(str(r["url"]).strip()):
+            raise ConfigError(f"{origin}: notify route {i + 1}: url must start with https:// (and contain no spaces).")
         out.append(Route(str(r.get("name") or f"{kind}{i + 1}"), kind, events, r.get("url"), r.get("url_env"), r.get("command"), origin))
     return out
 
@@ -175,12 +196,17 @@ def mode(project: Project | None) -> str:
 
 def _post(url: str, payload: Mapping[str, Any]) -> None:
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": f"slurmkit/{__version__}"})
+    try:
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": f"slurmkit/{__version__}"})
+    except ValueError:
+        raise RuntimeError(f"invalid webhook URL {_redact(url)}") from None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
                 resp.read()
             return
+        except ValueError:  # http.client.InvalidURL and similar: never echo the URL
+            raise RuntimeError(f"invalid webhook URL {_redact(url)}") from None
         except urllib.error.HTTPError as exc:
             if exc.code in (408, 429, 500, 502, 503, 504) and attempt < 2:
                 try:
@@ -235,7 +261,8 @@ def _send(event: Mapping[str, Any], targets: Iterable[Route]) -> dict[str, str]:
             deliver(route, event)
             outcome[route.name] = "sent"
         except Exception as exc:  # one failing route never stops the others
-            outcome[route.name] = f"error: {exc}"
+            url = route.url or (os.environ.get(route.url_env or "", "") if route.type != "command" else "")
+            outcome[route.name] = "error: " + (_scrub(str(exc), url) if route.type != "command" else str(exc))
     return outcome
 
 
@@ -285,7 +312,8 @@ def finished(snapshot: Snapshot) -> bool:
     if not snapshot.scheduler_ok:
         return False
     submitted = [st for st in snapshot.runs.values() if st.attempt is not None]
-    return bool(submitted) and not any(st.active for st in submitted)
+    still_running_orphans = any(st.active for st in snapshot.orphan_runs.values())  # removed from the definition
+    return bool(submitted) and not any(st.active for st in submitted) and not still_running_orphans
 
 
 def final_event(snapshot: Snapshot, store: FactStore | None = None) -> dict[str, Any]:

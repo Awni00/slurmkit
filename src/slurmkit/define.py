@@ -129,7 +129,9 @@ class Resources:
         for key, value in overrides.items():
             if key not in _RESOURCE_FIELDS or key == "extra":
                 continue
-            if isinstance(value, str) and value.startswith("x"):
+            multiply = isinstance(value, str) and (
+                re.fullmatch(r"x\d+(\.\d*)?", value) or (key in ("mem", "time") and value.startswith("x")))
+            if multiply:  # "xl" or "xeon" for a partition or constraint is a value, not a factor
                 current = getattr(self, key)
                 if key not in ("mem", "time"):
                     raise DefinitionError(f"Override {key}={value!r}: only mem and time can be multiplied.")
@@ -392,6 +394,12 @@ class Collection:
 
     def command_line(self, run: Run) -> str:
         """The command for ``run`` as one shell line (what the job executes)."""
+        line = self._command_line(run)
+        if not line.strip():
+            raise DefinitionError(f"{self.name}/{run.id}: the command is empty.")
+        return line
+
+    def _command_line(self, run: Run) -> str:
         spec = self.command
         if callable(spec) and not isinstance(spec, (str, list, tuple)):
             result = spec(run)
@@ -408,6 +416,8 @@ class Collection:
                 return spec.format(**run.params, run=run.id, collection=self.name)
             except (KeyError, IndexError) as exc:
                 raise DefinitionError(f"{self.name}/{run.id}: command placeholder {exc} has no value.") from None
+            except ValueError as exc:
+                raise DefinitionError(f"{self.name}/{run.id}: cannot read the command format string: {exc}.") from None
         return shlex.join([*(str(x) for x in spec), *render_flags(run.params, self.flags)])
 
     def resources_for(self, run: Run) -> Resources:

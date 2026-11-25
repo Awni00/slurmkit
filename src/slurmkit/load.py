@@ -30,6 +30,7 @@ def load_collections(path: str | os.PathLike) -> list[Collection]:
         extra.append(str(root))
     added = [p for p in extra if p not in sys.path]
     sys.path[:0] = added
+    before = set(sys.modules)
     try:
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
@@ -50,6 +51,7 @@ def load_collections(path: str | os.PathLike) -> list[Collection]:
                 sys.path.remove(p)
             except ValueError:
                 pass
+        _forget_local_modules(before, extra)
 
     if hasattr(module, "COLLECTIONS"):
         found = list(module.COLLECTIONS)
@@ -66,6 +68,27 @@ def load_collections(path: str | os.PathLike) -> list[Collection]:
         names.add(item.name)
         item.source = str(path)
     return found
+
+
+def _forget_local_modules(before: set[str], folders: list[str]) -> None:
+    """Drop modules that importing a definition loaded from its own folder or the project (helpers
+    such as ``common.py``), so the next definition imports its own helpers of the same name.
+    Installed packages (site-packages, a virtual environment inside the project) stay loaded."""
+    roots = [Path(f).resolve() for f in folders]
+    prefixes = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
+    for name in set(sys.modules) - before:
+        if name == "slurmkit" or name.startswith("slurmkit."):  # a second copy would break isinstance checks
+            continue
+        file = getattr(sys.modules.get(name), "__file__", None)
+        if not file:
+            continue
+        path = Path(file).resolve()
+        if "site-packages" in path.parts or "dist-packages" in path.parts:
+            continue
+        if any(path.is_relative_to(p) for p in prefixes):
+            continue
+        if any(path.is_relative_to(r) for r in roots):
+            sys.modules.pop(name, None)
 
 
 def _module_collections(module, path: Path) -> list[Collection]:

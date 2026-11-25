@@ -115,6 +115,7 @@ class Snapshot:
     collection: Collection
     runs: dict[str, RunState]
     orphans: dict[str, int] = field(default_factory=dict)  # run ids with facts but no definition -> attempts
+    orphan_runs: dict[str, RunState] = field(default_factory=dict)  # their states (they may still run)
     recovery: list[Recovery] = field(default_factory=list)
     to_publish: list[tuple[str, dict]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -321,6 +322,7 @@ def fold(
         collection=collection,
         runs={r: states[r] for r in states if r in collection},
         orphans=orphans,
+        orphan_runs={r: states[r] for r in states if r not in collection},
         recovery=list(recovery.values()),
         to_publish=to_publish,
         warnings=warnings,

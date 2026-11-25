@@ -197,3 +197,20 @@ def test_final_lists_causes_in_the_status_order():
     assert list(event["counts"]) == ["ok"] + expected
     assert event["text"].splitlines()[0] == "ok 1  " + "  ".join(f"{c} 1" for c in expected)
     assert event["text"].rstrip().endswith("--cause " + ",".join(expected))
+
+
+def test_webhook_urls_never_appear_in_errors_or_listings(tmp_path, monkeypatch):
+    secret = "T000/B000/SECRETTOKEN"
+    with pytest.raises(ConfigError, match="must start with https://") as exc:
+        notify.routes(project_with(tmp_path, f'[[notify.routes]]\ntype = "slack"\nurl = "hooks.slack.com/services/{secret}"\n'))
+    assert "SECRET" not in str(exc.value)
+    assert notify._redact(f"hooks.slack.com/services/{secret}") == "hooks.slack.com/…"
+    # A bad value in an environment variable is only found when sending.
+    p = project_with(tmp_path, '[[notify.routes]]\ntype = "slack"\nurl_env = "SK_TEST_HOOK"\n')
+    for value in (f"hooks.slack.com/services/{secret}", f"https://hooks.slack.com/services/{secret} X"):
+        monkeypatch.setenv("SK_TEST_HOOK", value)
+        outcome = notify.send_test(p)
+        assert outcome["slack1"].startswith("error:") and "SECRET" not in outcome["slack1"]
+    # Whatever an HTTP library puts in its message, the URL's path is scrubbed.
+    url = f"https://hooks.slack.com/services/{secret}"
+    assert "SECRET" not in notify._scrub(f"bad request for '/services/{secret}'", url)

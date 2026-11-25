@@ -194,3 +194,26 @@ def test_load_a_single_module_level_collection(tmp_path):
     f.write_text(body + "other = Collection(name='o', command=['true'], runs=[Run('a', {})])\n")
     with pytest.raises(DefinitionError, match=r"several Collection variables \(sweep, other\); list .* COLLECTIONS"):
         load_collection(f)
+
+
+def test_override_values_that_start_with_x():
+    from slurmkit import Resources
+
+    r = Resources(partition="day", mem="4G", time="01:00:00")
+    out = r.with_overrides({"partition": "xl", "constraint": "xeon", "mem": "x2"})
+    assert (out.partition, out.constraint, out.mem) == ("xl", "xeon", "8G")
+    with pytest.raises(DefinitionError, match="only mem and time"):
+        r.with_overrides({"cpus": "x2"})
+    with pytest.raises(DefinitionError, match="x<number>"):
+        r.with_overrides({"mem": "xlarge"})
+
+
+def test_job_files_may_live_in_a_subfolder(tmp_path, monkeypatch):
+    import json
+    import slurmkit
+
+    monkeypatch.setenv("SLURMKIT_RUN", "a")
+    monkeypatch.setenv("SLURMKIT_RESULTS_DIR", str(tmp_path))
+    monkeypatch.setenv("SLURMKIT_DONE_FILE", "out/final.json")
+    path = slurmkit.job(watch_signals=False).done(acc=1)
+    assert path == tmp_path / "out" / "final.json" and json.loads(path.read_text())["acc"] == 1
