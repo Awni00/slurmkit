@@ -238,3 +238,22 @@ def test_a_stop_requested_before_the_command_started(monkeypatch, tmp_path):
     assert slurmkit.job(watch_signals=False).stop_requested is None
     monkeypatch.setenv("SLURMKIT_STOP_REQUESTED", "USR1")
     assert slurmkit.job(watch_signals=False).stop_requested == "SIGUSR1"
+
+
+def test_metrics_of_an_earlier_attempt_are_not_shown(tmp_path):
+    import json
+    from slurmkit.fold import RunState
+    from slurmkit.project import Project
+    from slurmkit.results import read_metrics
+
+    (tmp_path / ".slurmkit").mkdir()
+    project = Project.at(tmp_path)
+    c = Collection(name="c", command=["true"], runs=[Run("a")], metrics="metrics.json")
+    folder = tmp_path / "res"
+    folder.mkdir()
+    (folder / "metrics.json").write_text(json.dumps({"acc": 0.9, "_slurmkit": {"attempt": 1}}))
+    st = lambda n: RunState("a", attempt=n, intent={"results": str(folder)})  # noqa: E731
+    assert read_metrics(project, c, st(1)) == {"acc": 0.9}
+    assert read_metrics(project, c, st(2)) == {}  # attempt 2 timed out before writing its own
+    (folder / "metrics.json").write_text(json.dumps({"acc": 0.5}))  # not written by slurmkit.job()
+    assert read_metrics(project, c, st(2)) == {"acc": 0.5}

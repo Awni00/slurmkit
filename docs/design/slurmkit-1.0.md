@@ -243,7 +243,7 @@ Every command accepts `--json`. Errors are one line; usage errors exit 2. Nothin
 - `cancel` asks for confirmation (`--yes` without a terminal). Runs whose group is still unbound are cancelled by voiding the group, only if every run in it is selected; if the group was bound meanwhile, its tasks are cancelled by job id. Finalizers are left to send the summary. Runs removed from the definition while they still run are cancelled too. When SLURM cannot be asked, `cancel` cancels nothing and says so.
 - `submit --dry-run` and `resubmit --dry-run` show the arrays and record nothing (no observations, no recovery). They replace draft 3's `plan` command.
 - `show` takes `--status ok,failed,active,timeout,…`, `--runs` (unknown ids are an error), `--params` (a column per param) and `--metrics N`; `logs` prints the latest attempt's log followed by the scheduler's own messages for the task (time limit, OOM), or `--path`.
-- `results` writes CSV or JSON (by `--format` or the output file's extension): collection, run, status, slurm_state, exit code, attempt, restart, job, times, runtime, changed, results folder, log, then `param.*` and `metric.*` (from the latest attempt's `metrics` file).
+- `results` writes CSV or JSON (by `--format` or the output file's extension): collection, run, status, slurm_state, exit code, attempt, restart, job, times, runtime, changed, results folder, log, then `param.*` and `metric.*` (from the `metrics` file in the run's results folder, only if the latest attempt wrote it: files written by `slurmkit.job()` record their attempt, and an earlier attempt's metrics are not shown; run 6).
 - `submit` warns when the definition file is named like a standard-library module (`collections.py`, `json.py`), which breaks `python` started in its folder (section 12, run 4).
 
 ### Scripting: `slurmkit.load`
@@ -427,7 +427,7 @@ Each row was checked against `sacct`, the facts, the logs, the results folders a
 
 Also seen:
 - A signal that arrives during a setup line is acted on only when the line ends: `early_term`'s TERM came at 15 s into the 45 s `sleep` and was handled 28 s later, 2 s before `KillWait` would have ended it with SIGKILL and no exit fact. Section 6 now says setup lines should be short.
-- The results folder is per run, not per attempt, so after `early_usr1`'s timed-out attempt 2, `show` and `results` still listed the metrics written by attempt 1. The metrics file records its attempt (`_slurmkit.attempt`).
+- The results folder is per run, not per attempt, so after `early_usr1`'s timed-out attempt 2, `show` and `results` still listed the metrics written by attempt 1. **Fix:** metrics are shown only when the latest attempt wrote them (the file records its attempt, `_slurmkit.attempt`).
 
 ## 13. Risks and open questions
 

@@ -65,6 +65,11 @@ def read_metrics(project: Project, collection: Collection, st: RunState) -> dict
         return {}
     if not isinstance(data, Mapping):
         return {}
+    # The results folder is per run, so it can hold an earlier attempt's file: show only the
+    # latest attempt's metrics (files written by slurmkit.job() record their attempt).
+    info = data.get("_slurmkit")
+    if isinstance(info, Mapping) and info.get("attempt") not in (None, st.attempt):
+        return {}
     return {k: v for k, v in data.items() if not k.startswith("_")}
 
 
