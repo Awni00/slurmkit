@@ -185,9 +185,9 @@ The rendered array script **is** the wrapper: SLURM signals only the batch scrip
 2. Appends to `logs/<collection>/<run>/a<n>.log` (`mkdir -p` first), starting with a header line: run, attempt, restart, node, start time. If the collection sets `done`, it notes the `done` file's identity.
 3. Installs its TERM, USR1 and INT traps, then runs `setup`. On failure, it publishes `exit~r<R>~setup` and exits 1. A signal that arrives before the command has started is kept, not forwarded:
    - TERM or INT means the job is ending. The wrapper does not start the command; it publishes `exit~r<R>~143` (or 130) with the signal and exits with that status.
-   - USR1 (`signal_before_end` on a job shorter than the warning time) is forwarded as soon as the command starts.
+   - USR1 (`signal_before_end` on a job shorter than the warning time, or during a long setup) is not sent on: the command starts with `SLURMKIT_STOP_REQUESTED=USR1` in its environment, and `slurmkit.job().stop_requested` is set from the start. A signal sent as the command starts can arrive before the program exists or has its handler, and is then lost or kills it (run 6).
 
-   Before this, an early USR1 killed the batch shell with no exit fact (default action).
+   Before this, an early USR1 killed the batch shell with no exit fact (default action). Bash runs a trap only between commands, so a signal that arrives during a setup line is acted on when that line ends: a setup line still running `KillWait` (30 s) after a TERM is killed with no exit fact. Setup lines should be short (`module load`, `conda activate`).
 4. Runs the command in the background in its own process group (`set -m`) and waits for it. While the command runs:
    - **TERM** (time limit, `scancel`, requeue, preemption) reaches only the wrapper. It forwards TERM once to the command's process group and keeps waiting, so the command can finish a checkpoint within `KillWait` (30 s on Misha). Without forwarding, the command gets no signal at all and is killed with SIGKILL.
    - **USR1**: if the collection sets `signal_before_end="10m"`, the script requests `--signal=B:USR1@600` and the wrapper forwards USR1 the same way. This is the hook for checkpoints that take longer than `KillWait`.
@@ -405,6 +405,30 @@ Small issues found, all fixed after the run (2026-11-22):
 4. The results CSV put a param that only a later run has (`param.alloc_mb`) after the metric columns. **Fix:** columns are base fields, then every `param.*`, then every `metric.*`, in the CSV, the JSON and `frame()`.
 5. Failure causes were listed in different orders in `status` and in the final summary. **Fix:** both use one order, `fold.STATUS_ORDER`.
 
+### Run 6: draft 4 (2026-11-25)
+
+Run 6 checked the draft-4 changes on Misha (code at `7507a2a`, plus the fix below for round 3), in a fresh project with one `command` route that wrote each message to a file. Two collections: `s6` (7 runs, `signal_before_end="60s"`, `done` set) and `s6b` (3 runs, `max_parallel=1`). A helper requeued, cancelled and signalled tasks once they ran. 14 submissions in three rounds:
+- round 1: `submit` (4 arrays, 2 finalizers);
+- round 2: a script, `c.submit(oom, resources=lambda r: r.resources.scaled(mem=1.5))`, and `resubmit s6 --status timeout --resume --set time=00:04:00` (2 arrays, 2 finalizers);
+- round 3: the same script again, and `resubmit s6 --runs early_usr1` (2 arrays, 2 finalizers).
+
+Each row was checked against `sacct`, the facts, the logs, the results folders and the message files.
+
+| Case | Outcome | Folded as |
+|---|---|---|
+| `ok1`, `ok2` | COMPLETED; done facts | ok |
+| `oom`: 900 MB | 500M: OUT_OF_MEMORY 0:125. Script: 750M (1.5 × the last attempt): OUT_OF_MEMORY again. Script again: 1125M: COMPLETED | oom, oom, ok (attempt 3) |
+| `usr1`: 2-minute limit, `signal_before_end="60s"` | USR1 at 54 s; checkpoint; exit 0; COMPLETED 0:0; exit fact with signal USR1, no done fact | **timeout** (the draft-4 rule; run 4 folded this as `no_result`). `resubmit --status timeout --resume --set time=00:04:00`: attempt 2 resumed and finished; ok |
+| `requeue_me`: `scontrol requeue` 20 s in | r0 checkpoint on TERM; r1 resuming; COMPLETED, restart 1 | ok, restart 1 |
+| `early_term`: `scancel` during a 45 s setup | Wrapper did not start the command; exit fact 143 with signal TERM; CANCELLED | cancelled |
+| `early_usr1`: `scancel --signal=USR1 --batch` during a 45 s setup | Round 1 (code at `7507a2a`): the USR1 was sent on as the command started, reached only the subshell before the program existed, and was lost; the program ran to the end: ok. **Fix:** the command starts with `SLURMKIT_STOP_REQUESTED=USR1` (section 6). Round 3: "stop already requested"; checkpoint at once; exit 0 | ok (round 1, wrong); timeout (round 3) |
+| `s6b`: array cancelled while tasks 1–2 were pending | `sacct` printed one row `3976909_[1-2%1]`, expanded to both tasks | cancelled ×3 |
+| Finalizers | One per submission; each started 1–17 s after its arrays ended (the round-1 one 1 s after the requeued rerun), and none had to wait for accounting, claimed its token and sent one message: 6 messages for 6 submissions. Summaries listed counts, failed runs, the `resubmit --status` command and "N run(s) of other submissions are still active" when another submission was running | |
+
+Also seen:
+- A signal that arrives during a setup line is acted on only when the line ends: `early_term`'s TERM came at 15 s into the 45 s `sleep` and was handled 28 s later, 2 s before `KillWait` would have ended it with SIGKILL and no exit fact. Section 6 now says setup lines should be short.
+- The results folder is per run, not per attempt, so after `early_usr1`'s timed-out attempt 2, `show` and `results` still listed the metrics written by attempt 1. The metrics file records its attempt (`_slurmkit.attempt`).
+
 ## 13. Risks and open questions
 
 - **Submission limits.** Misha allows 200 submissions per user per hour. Upstream Slurm's throttle counts an array once, and YCRC's plugin is probably the same (section 12). If it counted tasks, incremental `submit` would still finish a large sweep, slowly.
@@ -443,6 +467,6 @@ Small issues found, all fixed after the run (2026-11-22):
 2. **Submission:** rerunnable `submit`, recovery, the wrapper, the local backend and `slurmkit run`; end-to-end tests on the fake SLURM.
 3. **Commands and notifications:** `status`, `show`, `logs`, `results`, `cancel`, `resubmit`, the finalizer, routes; then `doctor` from the probe scripts.
 4. **Misha check:** a 20-task CPU sweep exercising timeout → resume, OOM → more memory, cancel, requeue, the finalizer and a test Slack webhook; results checked against `sacct`. Done as run 5 (section 12), except for a real Slack webhook.
-5. **Simplification** (draft 4, 2026-11-25): the Python API, simple `resubmit`, one status word, one summary per submission. Needs a short Misha check of the finalizer's wait and of the USR1 rule.
+5. **Simplification** (draft 4, 2026-11-25): the Python API, simple `resubmit`, one status word, one summary per submission. Checked on Misha as run 6 (section 12).
 6. **Pilot:** port one `transformer-theories-survey-eval` sweep.
 7. **Release:** docs, agent skill, showcase site, `v1.0.0`.

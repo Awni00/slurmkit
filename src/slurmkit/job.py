@@ -100,6 +100,9 @@ def job(watch_signals: bool = True) -> Job:
         results_dir=Path(env.get("SLURMKIT_RESULTS_DIR") or "."),
         job_id=env.get("SLURMKIT_JOB_ID"),
         done_file=env.get("SLURMKIT_DONE_FILE") or None,
+        # USR1 that reached the wrapper before the command started (signal_before_end on a job
+        # shorter than the warning time, or during a long setup).
+        _stop=[f"SIG{env['SLURMKIT_STOP_REQUESTED']}" if env.get("SLURMKIT_STOP_REQUESTED") else None],
     )
     if watch_signals and j.in_job:
         j.watch_signals()

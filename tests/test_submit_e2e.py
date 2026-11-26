@@ -331,7 +331,7 @@ def test_usr1_during_setup_is_passed_to_the_command(tmp_path):
     import signal
 
     marker = tmp_path / "got_usr1"
-    cmd = f"trap 'touch {marker}; exit 0' USR1; sleep 5 & wait"
+    cmd = f'[ "$SLURMKIT_STOP_REQUESTED" = USR1 ] && touch {marker}; exit 0'
     p, state = _wrapper(tmp_path, cmd, setup=[f"touch {tmp_path}/setup_started; sleep 2"], signal_before_end="10m")
     wait_for_line(tmp_path / "a1.log", "=== slurmkit")
     deadline = time.time() + 10
@@ -341,6 +341,7 @@ def test_usr1_during_setup_is_passed_to_the_command(tmp_path):
     assert p.wait(20) == 0
     log = (tmp_path / "a1.log").read_text()
     assert "received USR1" in log and "before the command started" in log and marker.exists()
+    assert "starting the command with SLURMKIT_STOP_REQUESTED=USR1" in log
     assert _exit_facts(state) == ["a~a1~exit~r0~0"]
 
 

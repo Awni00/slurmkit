@@ -228,3 +228,13 @@ def test_job_files_may_live_in_a_subfolder(tmp_path, monkeypatch):
     monkeypatch.setenv("SLURMKIT_DONE_FILE", "out/final.json")
     path = slurmkit.job(watch_signals=False).done(acc=1)
     assert path == tmp_path / "out" / "final.json" and json.loads(path.read_text())["acc"] == 1
+
+
+def test_a_stop_requested_before_the_command_started(monkeypatch, tmp_path):
+    import slurmkit
+
+    monkeypatch.setenv("SLURMKIT_RUN", "a")
+    monkeypatch.setenv("SLURMKIT_RESULTS_DIR", str(tmp_path))
+    assert slurmkit.job(watch_signals=False).stop_requested is None
+    monkeypatch.setenv("SLURMKIT_STOP_REQUESTED", "USR1")
+    assert slurmkit.job(watch_signals=False).stop_requested == "SIGUSR1"

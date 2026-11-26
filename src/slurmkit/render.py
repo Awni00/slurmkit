@@ -199,6 +199,14 @@ if [ "$SK_PENDING" = TERM ] || [ "$SK_PENDING" = INT ]; then
   sk_exit "$SK_STATUS"
   exit "$SK_STATUS"
 fi
+# USR1 that came during setup: the command starts with the stop already requested. Sending it
+# the signal instead would race the program's start: a signal that arrives before the program
+# exists, or before it installs its handler, is lost or kills it (seen on Misha, run 6).
+if [ "$SK_PENDING" = USR1 ]; then
+  SK_PENDING=""
+  export SLURMKIT_STOP_REQUESTED=USR1
+  echo "slurmkit: starting the command with SLURMKIT_STOP_REQUESTED=USR1"
+fi
 set -m
 # The command runs in a subshell. That subshell traps the signals so it is not killed before the
 # command finishes its checkpoint: bash runs a trap only after the foreground command returns, and
@@ -207,7 +215,7 @@ set -m
 # subshell starts, so the command sees them normally.
 ( trap 'exit $?' TERM USR1 INT; eval "$SK_COMMAND" ) </dev/null &
 SK_CHILD=$!
-# A signal that came during setup (USR1) or just before SK_CHILD was set goes to the command now.
+# A signal that came just before SK_CHILD was set goes to the command now.
 if [ -n "$SK_PENDING" ]; then SK_P="$SK_PENDING"; SK_PENDING=""; sk_forward "$SK_P"; fi
 while :; do
   wait "$SK_CHILD"; SK_STATUS=$?
