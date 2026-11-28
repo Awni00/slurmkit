@@ -147,8 +147,8 @@ def _checks(project: Project | None) -> list[Check]:
     return checks
 
 
-def _job_check(project: Project, timeout: int) -> list[Check]:
-    """Submit one tiny run through the real pipeline and check what it recorded."""
+def _job_check(project: Project, timeout: int, backend=None, poll: float = 5) -> list[Check]:
+    """Submit one tiny run through the real pipeline and check what it recorded (on SLURM unless ``backend`` is given)."""
     from . import facts
     from .backend.slurm import SlurmBackend
     from .define import Collection, Resources, Run
@@ -164,18 +164,18 @@ def _job_check(project: Project, timeout: int) -> list[Check]:
         resources=Resources(time="00:05:00", mem="500M", cpus=1, gpus=None),
         results=None,
     )
-    backend = SlurmBackend()
+    backend = backend or SlurmBackend()
     store = Store(project.collection_state(c.name))
     t0 = time.time()
     snap = refresh(c, store, backend)
-    report = submit(plan_new(snap, runs=[run_id]), project, backend)
+    report = submit(plan_new(snap, project, runs=[run_id]), project, backend)
     group = report.groups[0] if report.groups else None
     if group is None or group.outcome != "submitted":
         return [Check("test job", "fail", f"submission failed: {group.outcome if group else 'nothing submitted'} {group.message if group else ''}")]
     checks = [Check("test job", "info", f"submitted array {group.array_id}; waiting up to {timeout}s")]
     st = None
     while time.time() - t0 < timeout:
-        time.sleep(5)
+        time.sleep(poll)
         st = refresh(c, store, backend).runs[run_id]
         if st.phase == "final":
             break

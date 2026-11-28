@@ -1,5 +1,5 @@
 site_name: slurmkit
-site_description: Define, submit and track SLURM experiments as collections of jobs
+site_description: Submit and track experiment sweeps on SLURM clusters
 site_url: https://awni00.github.io/slurmkit/
 repo_url: https://github.com/Awni00/slurmkit
 repo_name: Awni00/slurmkit
@@ -92,23 +92,17 @@ markdown_extensions:
 nav:
   - Home: index.md
   - User Guide:
-    - Getting Started: getting-started.md
-    - Python Collections: python-collections.md
-    - Configuration: configuration.md
-    - Job Generation: job-generation.md
-    - Collections: collections.md
+    - Getting started: getting-started.md
+    - Defining a collection: defining-collections.md
+    - Tracking and resubmitting: tracking.md
+    - Scripting: scripting.md
     - Notifications: notifications.md
-    - Cross-Cluster Sync: sync.md
-    - CLI Reference: cli-reference.md
-  - API Reference:
-    - Overview: api/index.md
-    - Defining Collections: api/definitions.md
-    - Tracked Collections: api/collections.md
-    - Export: api/export.md
-    - Config: api/config.md
-    - Job Generation: api/generate.md
-    - SLURM Utilities: api/slurm.md
-    - Sync: api/sync.md
+    - Configuration and clusters: configuration.md
+    - Coming from 0.1: coming-from-0.1.md
+  - Reference:
+    - CLI: cli-reference.md
+    - Python API: api.md
+  - Design: design/slurmkit-1.0.md
 
 # Extra configuration
 extra:

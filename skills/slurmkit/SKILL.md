@@ -1,143 +1,136 @@
 ---
 name: slurmkit
-description: "Guide for AI agents running SLURM experiments with slurmkit (0.2+): defining sweeps in collection.py (or YAML specs), plan/submit/status/resubmit, failure triage, exporting results with metrics, notifications, sync and cleanup."
+description: "Guide for AI agents running SLURM experiment sweeps with slurmkit: writing a collection.py from an experiment script, submit/status/show/logs, failure triage by status, resubmitting (CLI selectors or a slurmkit.load script that scales resources per run), collecting results, and notifications."
 ---
 
-# slurmkit Skill
+# slurmkit
 
-Use this skill in repositories that run SLURM experiments with `slurmkit` (look for `.slurmkit/config.yaml`, `collection.py` files, or `job_spec.yaml` specs). Check the version with `slurmkit --version`; this guide is for 0.2+.
+Use this skill in repositories that run SLURM sweeps with `slurmkit`: look for `.slurmkit/config.toml` and `collection.py` files.
+
+Docs: https://awni00.github.io/slurmkit (the same pages are in the repository's `docs/`).
 
 ## Model
 
-- A **collection** is a named set of jobs (e.g. `lr-sweep/v1`; `/` nests folders). Its state lives in `.slurmkit/collections/<name>.yaml`.
-- Define it in a **`collection.py`** (preferred) with `Collection`, `Run` and `grid`, or in a YAML spec + Jinja template.
-- Each `Run` is one SLURM job; `Run.id` is the job name and script filename. Runs are matched by id, so re-running `submit` only adds new runs.
-- Each job keeps a list of **attempts** (primary + resubmissions). States: `pending`, `running`, `completed`, `failed`, `unknown`, `not_submitted`, plus the raw SLURM state (`TIMEOUT`, `OUT_OF_MEMORY`, `NODE_FAIL`, `PREEMPTED`, ...).
-- Scripts and logs go to `.jobs/<collection>/job_scripts/` and `.jobs/<collection>/logs/`. Jobs run from the project root (the nearest directory with `.slurmkit/`).
+- A **collection** is a named set of **runs**, defined in a Python file (`COLLECTION = Collection(...)`). Each run has a stable `id` and a dict of `params`. The collection gives the `command` (params are appended as `--kebab-flags`), `resources`, `setup` lines, a per-run `results` folder, and optionally a `done` file and a `metrics` file.
+- `submit` submits runs that were never submitted, as job arrays. Each submission of a run is an **attempt** (1, 2, 3, …). A SLURM requeue is a **restart** of the same attempt.
+- Every run has one **status**: `new`, `submitting`, `pending`, `running`, `finishing`, `unknown` while not final; `ok`, `no_result`, `error`, `setup`, `timeout`, `oom`, `preempted`, `node_fail`, `cancelled` when final. `failed` means any final status but `ok`; `active` means submitting, pending, running or finishing.
+- State is in `.slurmkit/state/<collection>/` (write-once files; never edit them). Logs are at `.slurmkit/logs/<collection>/<run>/a<attempt>.log`. Jobs start in the project root (the folder with `.slurmkit/`).
+- Nothing is resubmitted automatically. Policy (which runs, which resources) is your decision, made with the CLI selectors or a short Python script.
 
-Loop: `plan` → `submit` → `status` / `collections show` → triage logs → `resubmit` → `collections export`.
+## Using it as an agent
 
-## Non-interactive use (always)
+- Nothing prompts except `cancel`, which needs `-y` without a terminal.
+- `--json` on every command. `status NAME --json` has `counts`, `failed` (status → run ids), `changed`, `code_changed`, `notification_errors`, `warnings`. `show NAME --json` gives one object per run with `run`, `status`, `slurm_state`, `exit_code`, `attempt`, `restart`, `job_id`, `start`, `end`, `runtime_s`, `changed`, `results`, `log`, `param.*`, `metric.*`.
+- Errors are one line on stderr, `slurmkit: error: ...`; exit code 1 (2 for an argparse usage error). Read the message: it usually says what to pass instead.
+- A collection is named by its definition path (`experiments/x/collection.py`, or `PATH:NAME` when the file defines several) or, once submitted, by its name.
+- Off the cluster (no `squeue`), commands print a warning and use recorded state; statuses of active runs may be stale. Don't treat that as failure.
+- Login nodes are shared: `slurmkit run` executes a run in the foreground, so use it only for seconds-long checks.
 
-Agents have no terminal to answer prompts. Use:
-
-- `slurmkit --nointeractive <command> ...` (global flag, before the command): never prompt; missing arguments become errors.
-- `-y` on commands that confirm (`submit`, `resubmit`, `generate`, `collections cancel`, `collections delete`, `clean ...`, `install-skill`). Destructive commands refuse to run without `-y` when they cannot prompt.
-- `--json` for parsing: `plan`, `status`, `collections list|show|analyze`, `config show`.
-- `--no-refresh` on `status` / `collections show` / `collections analyze` when not on a SLURM host.
-- Exit status: 0 ok, 1 failure (including a declined confirmation), 2 usage error. Errors are on an `Error:` line; invalid choices suggest the closest value. `SLURMKIT_DEBUG=1` prints tracebacks.
-
-## Command cheat sheet
+## Cheat sheet
 
 | Goal | Command |
 |---|---|
-| Initialize project | `slurmkit init --yes` |
-| Inspect config | `slurmkit config show --json` |
-| Starter collection file | `slurmkit spec-template --python --name NAME -o experiments/X/collection.py` |
-| Starter YAML spec | `slurmkit spec-template -o experiments/X/job_spec.yaml` |
-| Preview changes (read-only) | `slurmkit plan experiments/X/collection.py --json` |
-| Write scripts only | `slurmkit generate experiments/X/collection.py -y` |
-| Apply changed params (unsubmitted runs re-rendered; submitted attempts untouched) | `slurmkit generate experiments/X/collection.py --update -y`, then `resubmit` the submitted ones |
-| Submit new runs | `slurmkit --nointeractive submit experiments/X/collection.py -y` |
-| Preview submit | `slurmkit submit experiments/X/collection.py --dry-run` |
+| Set up a project | `slurmkit init --account ACCOUNT --partition PARTITION` (add `--state-dir`/`--log-dir` if the repo is under `$HOME` on a cluster with file quotas) |
+| Check the cluster | `slurmkit doctor` (`--job` submits a small test job) |
+| Starter definition | `slurmkit new experiments/X/collection.py` |
+| Preview a submission | `slurmkit submit experiments/X/collection.py --dry-run` |
+| Submit new runs | `slurmkit submit experiments/X/collection.py` |
+| Try one run locally | `slurmkit run experiments/X/collection.py RUN_ID` |
 | Progress | `slurmkit status NAME --json` |
-| Per-job table | `slurmkit collections show NAME --state failed --json` |
-| Failure rates by param | `slurmkit collections analyze NAME --json` |
-| Refresh saved states | `slurmkit collections refresh NAME` (exit 1 if sacct fails) |
-| Resubmit | `slurmkit resubmit NAME --filter failed -y` |
-| Resubmit with changes | `slurmkit resubmit NAME --filter timeout --extra-params resume=true -y` |
-| Export results | `slurmkit collections export NAME -o runs.csv` |
-| Cancel active jobs | `slurmkit collections cancel NAME --dry-run`, then `-y` |
-| Stop tracking a collection | `slurmkit collections delete NAME -y` (scripts/logs kept) |
-| Notification check | `slurmkit notify test --dry-run` |
-| Cross-cluster snapshot | `slurmkit sync` / `slurmkit sync --push` |
-| Delete logs of quick failures | `slurmkit clean outputs NAME --dry-run` |
-
-Anywhere a collection NAME is expected, the path to its `collection.py` also works.
-
-## References
-
-- `references/mini_collection.py`: copyable `collection.py` with a filtered grid, per-run resources, `done_when` and `metrics`. Start here.
-- `references/mini_job_spec.yaml`, `references/mini_template.job.j2`: YAML spec and template, for repos that already use specs.
-- `references/mini_params_logic.py`, `references/mini_slurm_logic.py`: parse/filter and dynamic-resource hooks for YAML specs.
+| Per-run table | `slurmkit show NAME --status failed --json` |
+| A run's log | `slurmkit logs NAME RUN_ID --tail 80` (`--attempt N` for an older one) |
+| Resubmit by status | `slurmkit resubmit NAME --status timeout --dry-run`, then without `--dry-run` |
+| Resubmit with resources | `slurmkit resubmit NAME --status timeout --set time=08:00:00 --resume` |
+| Rerun after editing the definition | `slurmkit resubmit NAME --changed` |
+| Results table | `slurmkit results NAME -o runs.csv` (or `.json`) |
+| Cancel | `slurmkit cancel NAME --runs a b -y` (confirm with the user first) |
+| Notifications | `slurmkit notify routes`, `slurmkit notify test` |
 
 ## Playbooks
 
-### 1) Bootstrap
+### 1) Writing a `collection.py` from an experiment script
 
-1. Find the project root (directory with `.slurmkit/`). If missing, run `slurmkit init --yes` there and set `slurm_defaults` (partition, time, mem) in `.slurmkit/config.yaml` to match the cluster (`sinfo` lists partitions).
-2. Put each experiment's definition next to its code: `experiments/<name>/collection.py`.
-3. If the repo has old `.slurm-kit/` or `.job-collections/` state, run `slurmkit migrate`.
+1. Read the entry script and list its arguments and defaults.
+2. `command=["python", "path/to/train.py"]`, with the path relative to the project root. Params become `--kebab-case` flags; `flags="as_is"` keeps `snake_case`, `flags="hydra"` gives `key=value`. `True` is a bare flag; `False` and `None` are left out. For positional or oddly named arguments, use a format string (`"python train.py {lr} --out results/{collection}/{run}"`) or a function of the run.
+3. Build runs with `grid(...)` and plain Python. Give each run a readable id containing every swept value (`lr0.001-bs64-s0`); ids allow letters, digits and `._+=-`.
+4. `resources=Resources(partition=, time=, mem=, cpus=, gpus=, ...)`; per-run overrides with `Run(id, params, resources=Resources(...))`. Account and partition usually come from `[defaults]` in `.slurmkit/config.toml`. Ask `sinfo` or the user for partitions and GPU types; do not guess.
+5. `setup=["module load ...", "conda activate ..."]` for the environment.
+6. Have the script write results to `slurmkit.job().results_dir` (also `$SLURMKIT_RESULTS_DIR`). If you can edit the script, add `job.log_metrics(**m)` and `job.done(**summary)` at the end and set `metrics="metrics.json"`, `done="final.json"`: without `done`, a run that exits 0 after a silent failure counts as `ok`.
+7. For long runs, add `signal_before_end="10m"` and a checkpoint: on `job.stop_requested`, save and exit; on `job.resuming`, load the checkpoint. Copy the pattern from `references/mini_train.py`.
+8. Importing the file must have no side effects. Don't name it after a standard-library module (`collections.py`).
 
-### 2) Writing a `collection.py` from an experiment script
+Start from `references/mini_collection.py` (definition) and `references/mini_train.py` (the script's side).
 
-1. Read the entry script (`train.py`, ...) and list its CLI arguments and defaults.
-2. Use `command=["python", "path/to/train.py", ...]`: params are appended as `--kebab-case` flags (`flag_style="snake"` for `--snake_case`; `True` → bare flag; `False`/`None` omitted). Use a string command with `{param}` placeholders if the script takes positional or differently named arguments.
-3. Paths in `command` are relative to the project root (jobs `cd` there).
-4. Build runs with `grid(...)` and plain Python filters; give each run a readable, unique id containing every swept value. Ids allow letters, digits and `. _ - + =`.
-5. Set `results="results/{collection}/{run_id}"` and pass `{results_dir}` to the script so each run writes to its own directory (`$SLURMKIT_RESULTS_DIR` is also exported).
-6. If the script writes a final marker file, set `done_when` to it: `submit` skips done runs. If it writes a metrics JSON, set `metrics` so `export` picks it up.
-7. Put per-run resources in `resources(run)` or `Run(..., slurm={...})`; shell setup (`module load`, `conda activate`) in `setup=[...]`.
-8. Importing the file must not have side effects (no submissions, no heavy I/O).
+### 2) Submitting
 
-### 3) Plan and submit
+1. `slurmkit submit PATH --dry-run`: check the run count, the arrays and their `sbatch` options.
+2. For a new script or environment, run one run first: `slurmkit submit PATH --runs ONE_ID`, wait for it, read `slurmkit logs NAME ONE_ID`, check its results folder. Then submit the rest with `slurmkit submit PATH`.
+3. Confirm with the user before large or GPU-heavy submissions, and give the run count and resources.
+4. If `submit` stops at a submission limit, it says how many runs are left: run it again later. It is always safe to rerun.
+5. Jobs run the working tree as it is when they **start**. Don't edit code that queued jobs will run; `status` warns when `HEAD` moved while runs are active.
+6. To add runs, edit the definition and `submit` again. For a new version of a finished experiment, use a new collection name.
 
-1. `slurmkit plan experiments/X/collection.py` and check the counts: `new` will be submitted, `done` skipped, `tracked` left alone, `changed` needs `generate --update`, `stale` runs ran with older params (`resubmit NAME --filter stale -y`), `removed` is kept and not cancelled. Read any `warning` lines (unknown `{placeholders}`).
-2. Inspect one generated script before a large submission: `slurmkit generate ... -y`, then read a file in `.jobs/<name>/job_scripts/`.
-3. `slurmkit --nointeractive submit experiments/X/collection.py -y`. Job IDs are saved as they are submitted; if it is interrupted, re-run the same command to submit the rest.
-4. To add runs later, edit the file and run `plan` / `submit` again. For a new version of an experiment, use a new name (`lr-sweep/v2`) instead of editing a finished collection.
+### 3) Monitoring
 
-### 4) Monitor
+- `slurmkit status NAME --json` for counts. Don't poll in a tight loop: check every few minutes, matched to the expected runtime.
+- `pending` for long: look at `squeue -u $USER` for the reason (`Priority`, `QOSGrpGRES`, ...) and tell the user if it will not clear soon.
+- A summary is sent to notification routes when each submission ends, if routes are configured.
 
-- `slurmkit status NAME` for counts, `slurmkit collections show NAME --state failed` for job IDs and log paths.
-- If SLURM is unreachable, these print one warning and show saved states; don't treat that as job failure.
-- Don't poll in a tight loop; SLURM accounting updates on the order of a minute.
+### 4) Failure triage
 
-### 5) Failure triage
+1. `slurmkit status NAME --json` → `failed` groups run ids by status.
+2. For each status:
 
-1. `slurmkit collections show NAME --state failed --json`: collect `job_id`, raw state, and `output_path` per failed job.
-2. Group by raw state first: `TIMEOUT` (raise `time` or resume from checkpoint), `OUT_OF_MEMORY` (raise `mem`), `NODE_FAIL` / `PREEMPTED` (usually transient, resubmit as-is), `FAILED` / `CANCELLED` (read the log).
-3. Read the tail of each log (`output_path`); classify by root cause: resources, environment/dependency, data/path, code exception, scheduler/transient, wrong argument wiring.
-4. `slurmkit collections analyze NAME` shows whether failures concentrate on particular parameter values.
-5. Report: categories with counts, root cause per category, concrete fixes (code, collection file, config), and which jobs to resubmit.
+   | Status | Usual cause | Next step |
+   |---|---|---|
+   | `timeout` | hit the time limit, or stopped after USR1 (`signal_before_end`) | more time; `--resume` if the script checkpoints |
+   | `oom` | out of memory | more memory (scale per run, playbook 5) |
+   | `error` | non-zero exit: an exception, a bad argument, a missing file | read the log tail; fix the code or the definition |
+   | `no_result` | exited 0 without writing the `done` file | read the log: a skipped step, a caught exception, a wrong results path |
+   | `setup` | a `setup` line failed (`module load`, `conda activate`) | fix `setup`; nothing ran |
+   | `preempted`, `node_fail` | the cluster | resubmit as is |
+   | `cancelled` | a person or an administrator | ask the user before resubmitting |
+   | `unknown` | no record anywhere | check `sacct -j JOB_ID`; don't resubmit blindly |
 
-### 6) Resubmission
+3. Read logs: `slurmkit logs NAME RUN --tail 80`. Group failures by root cause, not by run. `slurmkit show NAME --params --status failed` shows whether failures concentrate on some param values.
+4. Report to the user: counts per cause, the cause with evidence (log lines), the fix, and which runs to resubmit with what. Fix code before resubmitting `error` runs.
 
-- `slurmkit resubmit NAME --filter failed -y` resubmits every failure. Specific filters (`timeout`, `oom`, `preempted`, `node_fail`, `cancelled`) match the resolved state only.
-- Always `--dry-run` first and check the count.
-- For Python collections, resubmit re-imports `collection.py`, so fixes to the command or resources apply. `--extra-params resume=true` appends `--resume true` to the command.
-- To change resources for retries, edit `slurm` / `resources` in `collection.py`, then resubmit (scripts are regenerated by default). `--no-regenerate` reuses existing scripts.
-- `--select-file sel.py` with `should_resubmit(context) -> bool` targets a subset; `--submission-group LABEL` labels a retry campaign; `--job-id ID` retries one job.
-- Each resubmission is a new attempt; history is kept.
+### 5) Resubmitting
 
-### 7) Results
+- CLI: `slurmkit resubmit NAME` with selectors that combine: `--status ...` (or `failed`), `--runs ...`, `--changed`. Add `--set key=value` for absolute resources over the definition's (`--set mem=64G time=12:00:00`) and `--resume` for `job.resuming`. Always `--dry-run` first and check the count.
+- `--set` is absolute and starts from the definition, not from the last attempt. To scale each run's last resources, or to decide per run (attempt caps, log contents), write a short script with `slurmkit.load`; see `references/mini_retry.py`:
 
-- `slurmkit collections export NAME -o runs.csv` (or `--format json`): one row per job with `state`, `raw_state`, `runtime_s`, timestamps, `output_path`, `results_dir`, `param.*`, `metric.*`.
-- For YAML collections: `--metrics 'results/{job_name}/metrics.json'` or config `export.metrics_path`.
-- Analyze with pandas: `df[df.state == "completed"].groupby("param.lr")["metric.val_acc"].agg(["mean", "std"])`.
+  ```python
+  import slurmkit
+  c = slurmkit.load("NAME")
+  print(c.submit([r for r in c.runs if r.status == "oom"],
+                 resources=lambda r: r.resources.scaled(mem=1.5), dry_run=True))
+  ```
 
-### 8) YAML specs (existing repos)
+  Run it on the login node with `dry_run=True` first, then without.
+- Params change only in the definition: edit it, then `resubmit NAME --changed`. Changing a run's params usually changes its id, which makes it a new run that `submit` picks up.
+- Put a cap on retries (`r.attempt < 4`). Don't resubmit the same failure repeatedly without a change.
 
-- `slurmkit plan spec.yaml --into NAME`, then `slurmkit generate spec.yaml --into NAME -y`, then `slurmkit submit NAME -y`.
-- `generate` skips parameter sets already in the collection; `--allow-duplicates` adds them again. It refuses to overwrite scripts tracked by another collection unless `--force` (prefer a distinct `job_subdir`).
-- Ensure `job_name_pattern` includes every swept parameter and the template uses every parameter. Keep the `#SBATCH --output` line.
+### 6) Results
 
-### 9) Notifications
+- `slurmkit results NAME -o runs.csv`: one row per run with status, timing, paths, `param.*` and `metric.*` (metrics from the latest attempt only).
+- In Python: `slurmkit.load("NAME").frame()` (pandas), e.g. `df[df.status == "ok"].groupby("param.lr")["metric.acc"].agg(["mean", "std"])`.
+- Report failed and missing runs next to the numbers, not just the averages.
 
-1. `slurmkit notify test --dry-run`, then `--route NAME`.
-2. In `collection.py`, `notify=True` adds an EXIT trap that calls `slurmkit notify job` and `slurmkit notify collection-final`.
-3. Validate with known IDs: `slurmkit notify job --job-id ID --exit-code 1 --dry-run`.
+### 7) Notifications
 
-### 10) Sync and cleanup
+- Routes are `[[notify.routes]]` in `~/.config/slurmkit/config.toml` (personal) or `.slurmkit/config.toml`: `type = "slack" | "discord" | "webhook" | "command"`, with `url_env` (preferred) or `url`, or `command`.
+- `slurmkit notify routes` lists them, `slurmkit notify test` sends a test message. Don't create webhooks or accounts for the user; ask them for the variable name.
 
-- `slurmkit sync` writes `.slurmkit/sync/<hostname>.yaml`; `--push` commits only that file and pushes. Use `--push` only if the repo workflow allows pushing from the cluster.
-- Set `slurm.cluster_name` if a collection file is shared across clusters and auto-detection fails.
-- Cleanup deletes files: always `--dry-run` first, check `--threshold` / `--min-age` (defaults from `cleanup.*`), then `-y`. `clean wandb` needs `pip install "slurmkit[wandb]"` and `--project` (or `wandb.default_projects`).
+## References
+
+- `references/mini_collection.py`: a definition with a filtered grid, per-run resources, `setup`, `done`, `metrics` and `signal_before_end`.
+- `references/mini_train.py`: the script's side: arguments, `slurmkit.job()`, checkpoint on `stop_requested`, resume on `resuming`, `log_metrics` and `done`.
+- `references/mini_retry.py`: a resubmission script: OOM with 1.5x memory, timeouts resumed with 2x time and an attempt cap, CUDA OOM found in the log; dry run by default.
 
 ## Guardrails
 
-- Run `plan` or `--dry-run` before every mutating step (`submit`, `resubmit`, `cancel`, `clean`).
-- Don't edit files under `.slurmkit/collections/` by hand; use the CLI or `CollectionManager.transaction`.
-- Don't edit generated scripts; change `collection.py` (or the spec/template) and regenerate.
-- Confirm with the user before cancelling jobs, deleting collections, cleaning outputs, or submitting large sweeps.
-- Treat the collection files as the source of truth for experiment state; `squeue`/`sacct` are for spot checks.
+- `--dry-run` before every `submit` and `resubmit`; confirm with the user before cancelling, before large submissions, and before deleting anything under `.slurmkit/` or `results/`.
+- Never edit files in `.slurmkit/state/`. To forget a collection, delete its state folder only with the user's approval.
+- Don't run training, evaluation or other heavy work on the login node, including through `slurmkit run`.
+- Check results against the files (logs, results folders, `sacct`) before telling the user a sweep succeeded.

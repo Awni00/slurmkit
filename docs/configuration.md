@@ -1,168 +1,121 @@
-# Configuration
+# Configuration and clusters
 
-slurmkit reads `.slurmkit/config.yaml` in the project root. Settings are merged in this order (later wins):
+## The project config
 
-1. Built-in defaults
-2. The config file
-3. Environment variables
-4. CLI flags
+`slurmkit init` writes `.slurmkit/config.toml` in the project root. Commit it. Commands find the project by walking up from the current folder to the nearest `.slurmkit/`, so they work from any subfolder.
 
-Create the file with `slurmkit init` (or `slurmkit init --yes` for the defaults without prompts). `slurmkit config show` prints the merged result.
+```toml
+# .slurmkit/config.toml
 
-## Project root
+# Resources every collection starts from (a collection's own resources override these).
+[defaults]
+account = "my-lab"
+partition = "day"
 
-slurmkit walks up from the current directory to the nearest directory that contains `.slurmkit/`, and treats it as the project root. Relative paths in the config, in collection files and in YAML specs resolve against that root, and jobs are submitted from it, so commands behave the same from any subdirectory.
+# Where state and logs live (defaults: .slurmkit/state and .slurmkit/logs).
+[paths]
+state_dir = "/gpfs/project/my-lab/me/slurmkit/state"
+log_dir = "/gpfs/project/my-lab/me/slurmkit/logs"
 
-`--config PATH` (or `$SLURMKIT_CONFIG`) points at a different config file. If that file sits in a `.slurmkit/` directory, its parent is the project root.
+[submit]
+max_array_size = 1000               # the cluster's limit on tasks per array
+finalizer = { partition = "day" }   # where the job that sends the summary runs; false: none
 
-## Default config
-
-```yaml
-# Root directory for job scripts and logs.
-jobs_dir: .jobs/
-
-# Patterns used to find a job's log when its script has no #SBATCH --output.
-output_patterns:
-  - "{job_name}.{job_id}.out"
-  - "{job_name}.{job_id}.*.out"
-  - "slurm-{job_id}.out"
-
-# Default SLURM arguments for every generated job.
-slurm_defaults:
-  partition: compute
-  time: "24:00:00"
-  mem: 16G
-  nodes: 1
-  ntasks: 1
-
-# How slurmkit calls SLURM.
-slurm:
-  command_timeout: 60    # seconds before sbatch/sacct/squeue/scancel is abandoned (0 = no limit)
-  cluster_name: null     # tags each attempt; empty = $SLURM_CLUSTER_NAME, then scontrol
-
-# Defaults for `slurmkit collections export`.
-export:
-  metrics_path: null     # e.g. "results/{job_name}/metrics.json"
-
-# Defaults for `slurmkit clean outputs` and `slurmkit clean wandb`.
-cleanup:
-  threshold_seconds: 300
-  min_age_days: 3
-
-ui:
-  mode: auto             # plain | rich | auto
-  interactive: true
-  columns:
-    collections_show:
-      - job_name
-      - job_id
-      - state
-      - runtime
-      - eta_completion
-      - attempt
-      - submission_group
-      - resubmissions
-      - output_path
-  collections_show:
-    pager: less          # less | none
-
-notifications:
-  defaults:
-    events: [job_failed]
-    timeout_seconds: 5
-    max_attempts: 3
-    backoff_seconds: 0.5
-    output_tail_lines: 40
-  job:
-    ai:
-      enabled: false
-      callback: null
-  collection_final:
-    attempt_mode: latest
-    min_support: 3
-    top_k: 10
-    include_failed_output_tail_lines: 20
-    ai:
-      enabled: false
-      callback: null
-  routes: []
-
-wandb:
-  entity: null
-  default_projects: []
+# Routes added to the user's (see Notifications).
+[[notify.routes]]
+type = "command"
+command = 'mail -s "$SLURMKIT_SUBJECT" lab-alerts@example.org'
 ```
 
-## Settings
-
-### `jobs_dir`
-
-Root for generated job scripts and logs. Each collection uses `{jobs_dir}/{job_subdir}/job_scripts/` and `{jobs_dir}/{job_subdir}/logs/`. For a Python collection, `job_subdir` defaults to the collection name; for a YAML spec it is the spec's `job_subdir` (see [Job Generation](job-generation.md)).
-
-### `output_patterns`
-
-slurmkit records each job's log path from the script's `#SBATCH --output` directive. When a script has none, it searches `jobs_dir` for a file matching one of these patterns. `{job_name}` and `{job_id}` are placeholders; the job ID must match as a whole token, so job `123` never matches `train.41234.out`.
-
-### `slurm_defaults`
-
-SLURM arguments applied to every generated job. A Python collection's `slurm`, `resources(run)` and `Run.slurm` are merged over them, in that order; a YAML spec's `slurm_args.defaults` and `slurm_args.logic` likewise.
-
-### `slurm.command_timeout`
-
-Seconds before a call to `sbatch`, `sacct`, `squeue` or `scancel` is abandoned (default 60). `0` disables the limit. A timed-out refresh is reported as a warning and saved states are shown.
-
-### `slurm.cluster_name`
-
-Name of the SLURM cluster this checkout talks to. Every new attempt records it, and refreshes only query attempts from the current cluster, so a collection shared between clusters (for example through git) never asks one cluster's `sacct` about another cluster's job IDs. Leave it empty to detect it from `$SLURM_CLUSTER_NAME`, then `scontrol show config`. Attempts without a recorded cluster are always queried.
-
-### `export.metrics_path`
-
-Default per-job metrics file for `slurmkit collections export`, used for YAML collections (Python collections set `metrics` in `collection.py`). Placeholders: `{job_name}`, `{job_id}`, `{collection}`, `{results_dir}` and any job parameter. Relative paths resolve against the project root. `--metrics` overrides it.
-
-### `cleanup`
-
-Defaults for `--threshold` (seconds) and `--min-age` (days) of `slurmkit clean outputs` and `slurmkit clean wandb`: only failed jobs that ran for at most `threshold_seconds` and are at least `min_age_days` old are deleted.
-
-### `ui`
-
-| Key | Description |
+| Section | Keys |
 |---|---|
-| `ui.mode` | `plain`, `rich` or `auto` (rich on a terminal). `--ui` overrides it |
-| `ui.interactive` | Allow prompts and the command picker on a terminal. `--nointeractive` overrides it |
-| `ui.columns.collections_show` | Columns of the jobs table in `collections show`, in order |
-| `ui.collections_show.pager` | `less` or `none` for `collections show` |
+| `[defaults]` | any `Resources` field: `partition`, `time`, `mem`, `cpus`, `gpus`, `nodes`, `ntasks`, `account`, `qos`, `constraint`, `extra` |
+| `[paths]` | `state_dir`, `log_dir`: absolute, or relative to the project root; `~` and `$VARS` are expanded |
+| `[submit]` | `max_array_size` (default 1000); `finalizer`: `false`, or a table of resources for the finalizer job |
+| `[[notify.routes]]` | see [Notifications](notifications.md) |
 
-### `notifications`
+Unknown sections, unknown `[defaults]` fields and unknown route keys are errors, so those typos do not go unnoticed. `slurmkit init` takes `--account`, `--partition`, `--state-dir` and `--log-dir` to fill them in; it never prompts.
 
-Routes (Slack, Discord, email, webhook), events and AI summary callbacks. A collection can override these settings: `notifications=` in `collection.py`, or a top-level `notifications` block in a YAML spec. See [Notifications](notifications.md).
+Resources combine in three layers, later ones winning field by field: `[defaults]`, the collection's `resources`, then a run's `resources` (see [Defining a collection](defining-collections.md#resources)).
 
-### `wandb`
+## The user config
 
-`wandb.entity` and `wandb.default_projects` are the defaults for `slurmkit clean wandb`.
+`~/.config/slurmkit/config.toml` (or `$XDG_CONFIG_HOME/slurmkit/config.toml`) holds your personal notification routes, outside any repository:
 
-## Fixed directories
+```toml
+[[notify.routes]]
+type = "slack"
+url_env = "SLACK_WEBHOOK_URL"
+```
 
-These paths are derived from the project root and are not configurable:
+## Where files go
 
-| Path | Contents |
-|---|---|
-| `.slurmkit/collections/` | One YAML file per collection (`lr-sweep/v1` → `lr-sweep/v1.yaml`) |
-| `.slurmkit/sync/` | Per-host snapshots written by `slurmkit sync` |
-| `.slurmkit/locks/collections/` | Lock files that serialize writes to each collection |
-| `.slurmkit/backups/` | Backups written by `slurmkit migrate` |
+| What | Default | Setting |
+|---|---|---|
+| State (one small JSON file per fact) | `.slurmkit/state/<collection>/` | `[paths] state_dir` |
+| Logs | `.slurmkit/logs/<collection>/<run>/a<attempt>.log` | `[paths] log_dir` |
+| Batch scripts | `.slurmkit/scripts/<collection>/` | |
+| Results | `results/<collection>/<run>/` | the collection's `results` |
 
-## Environment variables
+`init` writes `.slurmkit/.gitignore`, which keeps state, logs and scripts out of git.
 
-| Variable | Effect |
-|---|---|
-| `SLURMKIT_CONFIG` | Path to the config file |
-| `SLURMKIT_JOBS_DIR` | Overrides `jobs_dir` |
-| `SLURMKIT_WANDB_ENTITY` | Overrides `wandb.entity` |
-| `SLURMKIT_WANDB_PROJECT` | Overrides `wandb.default_projects` (comma-separated list) |
-| `SLURMKIT_DEBUG` | `1` prints the full traceback on errors |
-| `SLURM_CLUSTER_NAME` | Used for `slurm.cluster_name` when the config leaves it empty |
+!!! warning "File quotas on `$HOME`"
+    A large sweep writes tens of thousands of small state and log files. Many clusters limit the number of files in home folders. If your project is under `$HOME`, set `state_dir` and `log_dir` to project or scratch space; `init` and `doctor` warn when they are under `$HOME`. Scratch space is often purged after some weeks, so prefer project space for state.
 
-Generated job scripts also export `SLURMKIT_COLLECTION`, `SLURMKIT_RUN_ID`, `SLURMKIT_JOB_NAME` and `SLURMKIT_RESULTS_DIR` (Python collections). `slurmkit notify` uses `SLURMKIT_COLLECTION` to find the collection.
+The log folder's path must not contain a space (`#SBATCH --output` does not accept one); `submit` refuses it.
 
-## Timestamps
+## Checking a cluster: `slurmkit doctor`
 
-Times written by slurmkit include the UTC offset (`2026-03-15T10:35:00-05:00`). SLURM reports times without an offset; slurmkit reads them as local time on the machine that queried `sacct`.
+slurmkit relies on a few properties of the cluster and its shared filesystem. `doctor` checks them from the login node:
+
+```bash
+slurmkit doctor
+```
+
+On Yale's Misha, in the project from [Getting started](getting-started.md):
+
+```text
+ok python: ~/venv/bin/python3 (3.11.13)
+ok project: ~/my-project
+ok config: valid
+ok slurm commands: sbatch, squeue, sacct, scancel, scontrol
+ok squeue: answered in 0.0s
+ok sacct (accounting): answered in 0.0s
+-- slurm: version 24.11.7, cluster misha, KillWait 30 sec
+ok array size: slurmkit splits arrays at 1000; the cluster allows 10000
+-- script size: batch scripts are capped at 50000 bytes (slurmkit keeps per-task details in a separate file)
+-- submission rate: 200 submissions per hour (an array counts as one with job_submit/throttle); `submit` stops cleanly at the limit and continues when rerun
+ok state folder: ~/my-project/.slurmkit/state (writable; file clock -0.0s from this node)
+ok log folder: ~/my-project/.slurmkit/logs (writable; file clock -0.0s from this node)
+ok claims (hard links): exclusive; 0.8 ms per publish
+-- notifications: no routes (add [[notify.routes]] to ~/.config/slurmkit/config.toml)
+```
+
+Each line is one check: `ok`, `!!` for a warning, `XX` for a failure, or `--` for information. The checks:
+
+- the Python version, the project and its config;
+- that `sbatch`, `squeue`, `sacct`, `scancel` and `scontrol` exist, and that `squeue` and `sacct` answer;
+- the SLURM version, `KillWait`, the largest array, the batch script size limit and the submission rate limit, read from `scontrol show config`;
+- that the state and log folders are writable, and how far their file clock is from this node's;
+- that hard links are exclusive on the state folder (slurmkit's only locking primitive);
+- whether state or logs are under `$HOME`;
+- the notification routes, and that each `url_env` variable is set.
+
+`slurmkit doctor --job` also submits a small test job and checks what it records from a compute node: that it can write facts, and that its log arrives. It takes a minute or two on an idle partition (`--timeout` sets how long to wait, default 600 seconds). After the lines above, it adds:
+
+```text
+-- test job: submitted array 4025005; waiting up to 600s
+ok test job: COMPLETED (ok) in 65s; exit recorded from r817u09n03 (a compute node)
+ok job log: ~/my-project/.slurmkit/logs/_doctor/check-20261128-181001/a1.log
+```
+
+## Cluster behaviour worth knowing
+
+- **Arrays and limits.** Runs with the same resources are submitted as one job array, split at `max_array_size` tasks. Clusters often limit submissions per hour; an array counts as one submission on most (e.g. on Yale's Misha, 200 per hour). If `sbatch` refuses for that reason, `submit` stops and says how many runs are left; run it again later.
+- **Time limits.** At the limit, SLURM sends TERM, waits `KillWait` seconds (30 on most clusters), then kills the job. Use `signal_before_end` to get a warning early enough to save a checkpoint (see [Checkpoints](defining-collections.md#checkpoints-time-limits-and-preemption)).
+- **Code changes.** Queued jobs run the code as it is when they start. Pin code you are still editing (see [Code and paths](defining-collections.md#code-and-paths)).
+- **Login nodes are shared.** `slurmkit run` runs a run in the foreground: keep it to quick checks.
+
+## Several clusters
+
+Each cluster's checkout has its own `.slurmkit/state/`, which is not in git. A collection submitted on two clusters is tracked separately on each. To compare results across clusters, commit `slurmkit results NAME -o results/NAME-<cluster>.csv` from each.

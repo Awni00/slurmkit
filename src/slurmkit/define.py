@@ -420,7 +420,7 @@ class Collection:
             raise DefinitionError(f"{self.name}: results placeholder {exc} is unknown; use {{collection}}, {{run}}, {{attempt}}.") from None
 
     def spec(self, run: Run) -> dict[str, Any]:
-        """Everything that determines what the run does; changes are reported by ``plan``."""
+        """Everything that determines what the run does; a change marks the run as changed (``resubmit --changed``)."""
         return {
             "params": run.params,
             "command": self.command_line(run),

@@ -1,245 +1,94 @@
 # Notifications
 
-`slurmkit` supports webhook/chat and SMTP email notifications for job and collection lifecycle events.
+slurmkit sends one message per submission: a summary of how its runs ended, once they all have. It can go to Slack, Discord, a webhook, or any shell command (email, ntfy, a file).
 
-Supported transport types:
-- `webhook`
-- `slack`
-- `discord`
-- `email` (SMTP)
+```text
+slurmkit: width-sweep summary, 4 ok, 1 no_result, 1 cancelled
 
-Default behavior remains failure-first:
-- `notify job` defaults to `--on failed`
-- route event subscription defaults to `job_failed`
+ok 4  no_result 1  cancelled 1
 
-## Configuration
+w256-s1: no_result, attempt 1, job 1_1
+w1024-s1: cancelled, attempt 2, job 2_1
 
-Add notification settings to `.slurmkit/config.yaml`:
-
-```yaml
-notifications:
-  defaults:
-    events: [job_failed]
-    timeout_seconds: 5
-    max_attempts: 3
-    backoff_seconds: 0.5
-    output_tail_lines: 40
-
-  formatter:
-    callback: null  # "module.path:function_name"
-
-  job:
-    ai:
-      enabled: false
-      callback: null
-
-  collection_final:
-    attempt_mode: latest
-    min_support: 3
-    top_k: 10
-    include_failed_output_tail_lines: 20
-    ai:
-      enabled: false
-      callback: null
-
-  routes:
-    - name: team_slack
-      type: slack
-      url: "${SLACK_WEBHOOK_URL}"
-      events: [job_failed, collection_failed]
-      formatter_callback: null
-
-    - name: personal_discord
-      type: discord
-      url: "${DISCORD_WEBHOOK_URL}"
-      events: [job_failed, job_completed]
-
-    - name: custom_ops
-      type: webhook
-      url: "${OPS_WEBHOOK_URL}"
-      headers:
-        Authorization: "Bearer ${OPS_WEBHOOK_TOKEN}"
-      events: [job_failed, collection_failed, collection_completed]
-
-    - name: team_email
-      type: email
-      to: ["ops@example.com", "ml@example.com"]
-      from: "${SLURMKIT_EMAIL_FROM}"
-      smtp_host: "${SMTP_HOST}"
-      smtp_port: 587
-      smtp_username: "${SMTP_USER}"
-      smtp_password: "${SMTP_PASSWORD}"
-      # smtp_ssl / smtp_starttls are optional: port 465 implies smtp_ssl,
-      # otherwise STARTTLS is used (smtp_starttls defaults to `not smtp_ssl`).
-      events: [job_failed, collection_failed]
+Resubmit: slurmkit resubmit width-sweep --status no_result,cancelled
 ```
 
-Route-level settings override `notifications.defaults`.
-`output_tail_lines: 0` (and `collection_final.include_failed_output_tail_lines: 0`) turns the log tail off.
+That is the summary of the whole collection, as `slurmkit notify final width-sweep` sends it by hand. A submission's own summary says `submission ended` instead of `summary` and counts only that submission's runs. The message lists up to 15 failed runs and the `resubmit` command for them, and says how many runs of other submissions of the collection are still active.
 
-Formatter callback precedence:
-1. `notifications.routes[].formatter_callback` (if provided)
-2. `notifications.formatter.callback` (global)
-3. Built-in default formatter
+## Routes
 
-Set `formatter_callback: null` (or empty string) on a route to opt out of global callback.
+A route is a `[[notify.routes]]` table. Put personal routes in `~/.config/slurmkit/config.toml` (outside git, since webhook URLs are secrets); routes in the project's `.slurmkit/config.toml` are added to them.
 
-`url`, `headers`, and email fields support `${ENV_VAR}` interpolation. Missing env vars are reported as route configuration errors at runtime, but only for routes that are actually used: routes that are disabled, not subscribed to the event, or excluded by `--route` are skipped before validation.
+```toml
+# ~/.config/slurmkit/config.toml
+[[notify.routes]]
+type = "slack"                      # slack | discord | webhook | command
+url_env = "SLACK_WEBHOOK_URL"       # or url = "https://hooks.slack.com/services/..."
 
-For `type: email`:
-- required fields: `to`, `from`, `smtp_host`
-- `to` supports string, comma-separated string, or list of strings
-- `smtp_ssl: true` (or `smtp_port: 465`) selects implicit TLS; otherwise STARTTLS is on by default
-- `smtp_starttls` and `smtp_ssl` cannot both be `true`
-- `smtp_username` and `smtp_password` must be set together (or both omitted)
-
-Callbacks (formatter and AI) are written as `module.path:function` or `path/to/file.py:function`.
-Module paths are imported with the project root on `sys.path` (no `PYTHONPATH` needed); file paths are relative to the project root.
-
-Formatter callback contract:
-- Signature: `def format_notification(payload: Dict[str, Any]) -> Dict[str, Any]`
-- Payload includes `meta.route_name` and `meta.route_type`.
-- Supported return keys:
-  - `chat` for `slack`/`discord`
-  - `email_subject` for `email`
-  - `email_body` for `email`
-- Invalid callback output is partially ignored by field and missing/invalid fields fall back to built-in formatter output.
-
-### Collection-Specific Overrides from `spec.yaml`
-
-When a collection was created via `slurmkit generate ...`, slurmkit stores `generation.spec_path` in the collection metadata.
-`notify job` and `notify collection-final` use this precedence:
-
-1. Top-level `notifications` in the collection's `spec.yaml`
-2. Global `.slurmkit/config.yaml` `notifications`
-
-Merge semantics:
-- Dictionary fields deep-merge (spec values override global values).
-- List fields replace (not append), including `notifications.routes`.
-
-If the spec file is missing, unreadable, or malformed, slurmkit prints a context warning and falls back to the global config.
-
-Example `job_spec.yaml` override:
-
-```yaml
-notifications:
-  defaults:
-    output_tail_lines: 15
-  job:
-    ai:
-      enabled: true
-      callback: "utilities.slurmkit.ai_callbacks:summarize_job_payload"
-  collection_final:
-    ai:
-      enabled: true
-      callback: "utilities.slurmkit.ai_callbacks:summarize_collection_report"
+[[notify.routes]]
+name = "mail"
+type = "command"
+command = 'mail -s "$SLURMKIT_SUBJECT" me@example.org'
 ```
 
-See the runnable demo in [examples/demo_project/README.md](../examples/demo_project/README.md).
+| Key | Meaning |
+|---|---|
+| `type` | `slack`, `discord` or `webhook` (an HTTPS POST), or `command` (a shell command) |
+| `url` | the webhook URL; must start with `https://` |
+| `url_env` | instead of `url`: an environment variable that holds it, so the URL stays out of files |
+| `command` | for `type = "command"`: run by the shell, with the message on stdin |
+| `name` | optional; shown by `notify routes` and in errors (default: the type and its number) |
 
-## Commands
+- **Slack and Discord** get the subject and the message as text. Discord's are cut to 2,000 characters.
+- **`webhook`** gets the whole event as JSON: `event`, `collection`, `token`, `subject`, `text`, `counts`, `failed` (run, status, exit code, attempt, job id), `others_active`, `host`, `time`.
+- **`command`** gets the subject and message on stdin, and `SLURMKIT_EVENT`, `SLURMKIT_SUBJECT`, `SLURMKIT_COLLECTION`, `SLURMKIT_TOKEN` and `SLURMKIT_EVENT_JSON` in its environment. Use it for anything else: email, ntfy, Pushover, a file, your own summarizer.
 
-### Test routes
+slurmkit shows only a URL's host and a command's program name, in listings and in errors. A failed HTTP send is retried twice (on a 429 or 5xx response, honouring `Retry-After`, or a connection failure), except a request that timed out, which may have arrived. One failing route does not stop the others.
+
+## Checking routes
 
 ```bash
-slurmkit notify test
-slurmkit notify test --route team_slack
-slurmkit notify test --dry-run
-slurmkit notify test --route team_email --dry-run
-# then run live (no --dry-run) once SMTP/env vars are configured
-slurmkit notify test --route team_email
+slurmkit notify routes
 ```
 
-### Send job notification
+```text
+  inbox (command: cat …)  from ~/my-project/.slurmkit/config.toml
+```
 
 ```bash
-slurmkit notify job --job-id 12345 --exit-code 1
-slurmkit notify job --job-id 12345 --exit-code 0 --on always
-slurmkit notify job --job-id 12345 --route team_slack --route custom_ops
-slurmkit notify job --job-id 12345 --dry-run
+slurmkit notify test               # a test message to every route; --route NAME for one
 ```
 
-`--on` accepts `failed` (default) or `always`.
-
-Both `notify job` and `notify collection-final` find the job's collection from `--collection`, else from the `SLURMKIT_COLLECTION` environment variable (used only if that collection tracks the job), else by searching all collections.
-
-### Send collection-final notification
-
-```bash
-slurmkit notify collection-final --job-id 12345
-slurmkit notify collection-final --job-id 12345 --collection exp1
-slurmkit notify collection-final --job-id 12345 --trigger-exit-code 0
-slurmkit notify collection-final --job-id 12345 --route custom_ops --strict
-slurmkit notify collection-final --job-id 12345 --no-refresh --dry-run
+```text
+  inbox: sent
 ```
 
-`notify collection-final` behavior:
-- refreshes collection state before finality check (unless `--no-refresh`)
-- records the trigger job's outcome from `--trigger-exit-code` (0 -> `COMPLETED`, otherwise `FAILED`) unless SLURM already reports it terminal; the EXIT trap runs before SLURM marks the job finished, so this is what lets the last of several jobs that finish together see all the others as done
-- uses latest-attempt semantics to classify each logical job
-- sends `collection_completed` or `collection_failed` only when collection is terminal
-- without `--trigger-exit-code`, a trigger job that is the only active row is treated as `unknown` and a warning is printed
-- deduplicates by terminal-state fingerprint (use `--force` to bypass): the trigger claims the snapshot under the collection lock, sends without holding the lock, then marks it sent; if every route fails the claim is dropped so a later trigger can retry (a claim left by a crashed process expires after 15 minutes)
-- `--dry-run` never records trigger state, claims or sent markers
+`slurmkit doctor` checks the routes too, including that each `url_env` variable is set.
 
-## Job Script Integration
+## How the summary is sent
 
-Recommended shell pattern to preserve original job exit code while triggering both job and collection-final notifications:
+When at least one route is set, `submit` and `resubmit` (and `slurmkit.load(...).submit(...)`) add a small **finalizer** job to each submission:
 
-```bash
-trap 'rc=$?; slurmkit notify job --job-id "${SLURM_JOB_ID}" --exit-code "${rc}"; slurmkit notify collection-final --job-id "${SLURM_JOB_ID}" --trigger-exit-code "${rc}"; exit "${rc}"' EXIT
+- It waits for the submission's arrays to end (`--dependency=afterany`), whatever happened to them.
+- It asks for 1 CPU, 1 GB and 15 minutes, with the collection's account and QOS. The partition is `[submit.finalizer]`'s if set, else the project default's: a GPU partition may refuse a CPU-only job.
+- When it starts, it waits until SLURM has recorded how every run ended (accounting can lag a few seconds), asking every 30 seconds for at most 10 minutes. Then it sends the summary.
+- It runs `python -m slurmkit notify final ...` with the Python that ran `submit`, so that environment must be reachable from the compute nodes. Environment variables go with the job, so `url_env` works.
+- `slurmkit cancel` leaves finalizers alone, so cancelled runs are reported too.
+
+Each summary is sent at most once: the finalizer first claims it with an exclusive file, so a second finalizer (after a requeue, say) sends nothing. `status` reports failed sends, and `slurmkit notify final NAME` sends a summary of the whole collection by hand.
+
+Turn finalizers off with `[submit] finalizer = false`, or choose where they run:
+
+```toml
+# .slurmkit/config.toml
+[submit]
+finalizer = { partition = "day" }
 ```
 
-If your script handles exits explicitly, use equivalent end-of-script flow:
+## Compute nodes without network
 
-```bash
-rc=$?
-slurmkit notify job --job-id "${SLURM_JOB_ID}" --exit-code "${rc}"
-slurmkit notify collection-final --job-id "${SLURM_JOB_ID}" --trigger-exit-code "${rc}"
-exit "${rc}"
-```
+The finalizer sends from a compute node. On a cluster whose compute nodes cannot reach the internet, use a `command` route that the node can reach (the cluster's `mail`, a file on shared storage), or set `finalizer = false` and check with `slurmkit status`, or with a script on the login node (see [Scripting](scripting.md#scripts-that-watch)).
 
-## Event Model
+## Anything else
 
-`notify job` derives event from exit code:
-- `exit_code != 0` -> `job_failed`
-- `exit_code == 0` -> `job_completed`
-
-`notify collection-final` emits:
-- `collection_failed` when terminal and any effective job is failed/unknown
-- `collection_completed` when terminal and all effective jobs are completed
-
-By default (`--on failed`), completed job notifications are skipped.
-
-## Canonical Webhook Payload
-
-For `type: webhook`, slurmkit sends stable `schema_version: v1` JSON.
-
-Job payload includes:
-- `event`
-- `generated_at`
-- `context_source` (`collection_match`, `env_only`, `ambiguous_match`)
-- `job`
-- `collection` (when uniquely resolved)
-- `ai_status`
-- optional `ai_summary`
-- `host`
-- `meta` (route name/type)
-
-Collection-final payload additionally includes:
-- `collection_report` (summary counts, failed rows, risky/stable values, recommendations)
-- `trigger_job_id`
-- `ai_status`
-- optional `ai_summary`
-
-Test payload includes deterministic baseline fields and does not run AI callbacks.
-
-For `slack`/`discord`, slurmkit sends a human-readable summary with key metadata (the job log tail is in a code block).
-Messages are kept within each transport's limit (Discord 2000 characters, Slack 40000): the log tail is shortened first, keeping its last lines.
-HTTP 429/408 and 5xx responses are retried (429 honours `Retry-After`, capped at 30 s); other 4xx responses are not.
-Optional formatter callbacks can override message text via `chat`.
-
-For `email`, slurmkit sends plain-text emails through SMTP with built-in subject/body formatting.
-Optional formatter callbacks can override `email_subject` and `email_body`.
-
-If formatter callbacks fail (load/execute/validation), delivery still proceeds with built-in formatter output and warnings are shown in CLI output.
+There is one event, the submission summary. A message per failure, a daily digest or "tell me at 90 %" is a short script over `slurmkit.load(...)`, run by cron or by an agent polling `slurmkit status NAME --json`, or a `command` route that does its own filtering with `SLURMKIT_EVENT_JSON`.

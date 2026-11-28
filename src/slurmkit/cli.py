@@ -189,8 +189,9 @@ from slurmkit import Collection, Resources, Run, grid
 
 COLLECTION = Collection(
     name="{name}",
-    # Params are appended as flags: python train.py --lr 0.001 --seed 0
-    command=["python", "train.py"],
+    # Jobs start in the project root. Params are appended as flags:
+    #   python {script} --lr 0.001 --seed 0
+    command=["python", "{script}"],
     resources=Resources(time="01:00:00", mem="8G", cpus=4),
     setup=[
         # "module load miniconda",
@@ -216,7 +217,11 @@ def cmd_new(args: argparse.Namespace, out: Out) -> int:
     name = args.name or (path.parent.name if path.stem == "collection" else path.stem)
     name = "".join(ch if ch.isalnum() or ch in "._+=-" else "-" for ch in name) or "my-sweep"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_NEW_TEMPLATE.format(name=name))
+    # Jobs cd to the project root, so the command names train.py relative to it.
+    root = find_root(path.parent) or Path.cwd()
+    folder = path.parent.resolve()
+    script = (folder / "train.py").relative_to(root).as_posix() if folder.is_relative_to(root) else str(folder / "train.py")
+    path.write_text(_NEW_TEMPLATE.format(name=name, script=script))
     out.print(f"Wrote {path}")
     out.print(f"Next: edit it, then slurmkit submit {path} --dry-run")
     out.emit({"path": str(path), "name": name})
@@ -708,7 +713,7 @@ def _parser() -> argparse.ArgumentParser:
     sp = add("new", cmd_new, "write a starter collection definition")
     sp.add_argument("path", help="file (…/collection.py) or folder")
     sp.add_argument("--name", help="collection name (default: the folder name)")
-    sp.add_argument("--force", action="store_true")
+    sp.add_argument("--force", action="store_true", help="overwrite an existing file")
 
     sp = add("submit", cmd_submit, "submit runs that were never submitted; safe to rerun")
     sp.add_argument("target", help="definition file (or collection name)")
@@ -728,7 +733,7 @@ def _parser() -> argparse.ArgumentParser:
 
     sp = add("run", cmd_run, "run one run here, in the foreground, with the job wrapper (records nothing)")
     sp.add_argument("target", help=target_help)
-    sp.add_argument("run")
+    sp.add_argument("run", help="the run's id")
     sp.add_argument("--real-results", action="store_true", help="write to the run's real results folder")
     sp.add_argument("--keep", action="store_true", help="keep the scratch folder")
 
@@ -744,24 +749,25 @@ def _parser() -> argparse.ArgumentParser:
 
     sp = add("logs", cmd_logs, "print a run's log (latest attempt)")
     sp.add_argument("target", help=target_help)
-    sp.add_argument("run")
-    sp.add_argument("--attempt", type=int)
+    sp.add_argument("run", help="the run's id")
+    sp.add_argument("--attempt", type=int, metavar="N", help="this attempt's log (default: the latest)")
     sp.add_argument("-n", "--tail", type=int, metavar="N", help="last N lines")
     sp.add_argument("--path", action="store_true", help="print the log's path only")
 
     sp = add("results", cmd_results, "one row per run (params, status, metrics) as CSV or JSON")
     sp.add_argument("target", help=target_help)
     sp.add_argument("-o", "--output", help="write to a file (format from its extension)")
-    sp.add_argument("--format", choices=["csv", "json"])
-    sp.add_argument("--no-metrics", action="store_true")
+    sp.add_argument("--format", choices=["csv", "json"], help="output format (default: from -o's extension, else csv)")
+    sp.add_argument("--no-metrics", action="store_true", help="leave out the metric.* columns")
 
     sp = add("cancel", cmd_cancel, "cancel queued and running runs")
     sp.add_argument("target", help=target_help)
     sp.add_argument("--runs", nargs="+", help="only these runs")
-    sp.add_argument("-y", "--yes", action="store_true")
+    sp.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
 
     sp = add("notify", cmd_notify, "notification routes: list, test, or send a collection's summary now")
-    sp.add_argument("action", choices=["routes", "test", "final"])
+    sp.add_argument("action", choices=["routes", "test", "final"],
+                    help="routes: list them; test: send a test message; final: send a collection's summary now")
     sp.add_argument("target", nargs="?", help="for final: " + target_help)
     sp.add_argument("--route", help="for test: only this route")
     sp.add_argument("--token", help=argparse.SUPPRESS)  # the finalizer: its submission

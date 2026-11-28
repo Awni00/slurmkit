@@ -96,6 +96,8 @@ def test_new_writes_a_definition_that_plans(proj, backend, capsys):
     capsys.readouterr()
     code, data, _ = jrun(capsys, "submit", "exp2/collection.py", "--dry-run")
     assert code == 0 and data[0]["collection"] == "exp2" and len(data[0]["submit"]) == 4
+    # Jobs start in the project root, so the command names the script relative to it.
+    assert '["python", "exp2/train.py"]' in (proj / "exp2" / "collection.py").read_text()
 
 
 def test_submit_status_show_results_logs_resubmit(proj, backend, capsys):
@@ -273,6 +275,18 @@ def test_doctor_runs_without_slurm(proj, capsys):
         assert code == 1
 
 
+
+def test_doctor_test_job_runs_and_is_recorded(proj):
+    from slurmkit import doctor
+
+    be = LocalBackend()
+    try:
+        checks = doctor._job_check(Project.load(), timeout=60, backend=be, poll=0.2)
+    finally:
+        be.close()
+    levels = {(c.name, c.level) for c in checks}
+    assert ("test job", "ok") in levels and ("job log", "ok") in levels, checks
+
 def test_definition_file_shadowing_a_stdlib_module_is_flagged(proj, backend, capsys):
     (proj / "exp" / "json.py").write_text((proj / "exp" / "collection.py").read_text())
     code, _, err = run(capsys, "submit", "exp/json.py", "--dry-run")
@@ -413,3 +427,14 @@ def test_a_log_folder_with_a_space_is_refused(proj, fake, capsys):
     cfg.write_text(cfg.read_text().replace("[paths]\n", f'[paths]\nlog_dir = "{proj}/my logs"\n'))
     code, _, err = run(capsys, "submit", "exp/collection.py")
     assert code == 1 and "contains a space" in err
+
+
+def test_results_dir_of_a_run_never_submitted(proj, fake):
+    (proj / "exp" / "fresh.py").write_text(
+        "from slurmkit import Collection, Run\n"
+        "COLLECTION = Collection(name='fresh', command=['true'], results='out/{run}/{attempt}', runs=[Run('a')])\n")
+    import slurmkit
+
+    r = slurmkit.load("exp/fresh.py", backend=fake).run("a")
+    # A script can skip runs whose results already exist: the folder of the next attempt.
+    assert r.status == "new" and r.results_dir == proj / "out" / "a" / "1"

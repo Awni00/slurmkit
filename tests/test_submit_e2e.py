@@ -216,6 +216,7 @@ def test_resubmit_from_a_script_scales_what_the_last_attempt_had(proj, local):
     # A dict sets fields over the definition's resources.
     report = loaded.submit(["b"], resources={"partition": "other"}, dry_run=True)
     assert report.groups[0].sbatch_args == ["--partition=other"]
+    assert str(report) == "dry-run: 1 run(s) [--partition=other]"
 
 
 def test_dry_run_writes_nothing(proj, local):

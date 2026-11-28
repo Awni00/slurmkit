@@ -159,8 +159,8 @@ class SubmitReport:
     def __str__(self) -> str:
         lines = []
         for g in self.groups:
-            what = f"array {g.array_id}" if g.array_id else g.outcome
-            lines.append(f"{g.outcome} {what}: {len(g.choices)} run(s) [{' '.join(g.sbatch_args)}]"
+            what = f"{g.outcome} array {g.array_id}" if g.array_id else g.outcome
+            lines.append(f"{what}: {len(g.choices)} run(s) [{' '.join(g.sbatch_args)}]"
                          + (f" - {g.message}" if g.message else ""))
         for reason, names in self.skipped.items():
             lines.append(f"skipped {len(names)} {reason}: {', '.join(names[:5])}" + (" …" if len(names) > 5 else ""))

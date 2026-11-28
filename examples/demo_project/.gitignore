@@ -1,24 +1,5 @@
-# slurmkit generated files
+# Made by `slurmkit init` and by running the sweep
 .slurmkit/
-.jobs/
-
-# Python
-__pycache__/
-**/__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-
-# Training outputs
-checkpoints/
-logs/training/
 results/
-wandb/
-
-# Editor files
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
+runs.csv
+__pycache__/

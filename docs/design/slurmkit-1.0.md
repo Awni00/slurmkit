@@ -429,6 +429,10 @@ Also seen:
 - A signal that arrives during a setup line is acted on only when the line ends: `early_term`'s TERM came at 15 s into the 45 s `sleep` and was handled 28 s later, 2 s before `KillWait` would have ended it with SIGKILL and no exit fact. Section 6 now says setup lines should be short.
 - The results folder is per run, not per attempt, so after `early_usr1`'s timed-out attempt 2, `show` and `results` still listed the metrics written by attempt 1. **Fix:** metrics are shown only when the latest attempt wrote them (the file records its attempt, `_slurmkit.attempt`).
 
+### Run 7: the documentation walkthrough (2026-11-28)
+
+Run 7 followed `examples/demo_project/README.md` on Misha, in a fresh copy with slurmkit installed from the working tree into a venv: `init`, `doctor`, `run`, `submit` (array 4024916: 4 ok, 4 `NameError`), the fix, `resubmit --status failed` (array 4024949: 4 ok), `results`. Every status, exit code and metric matched `sacct` and the `final.json` files, and the Getting started page now shows this output. `doctor --job` crashed with a `TypeError`: the draft-4 change to `plan_new` had missed its call in `doctor.py`, and no test covered the job check. **Fix:** the call passes the project, and a test runs the job check with the local backend. After the fix, the test job (array 4025005) completed on a compute node and its log arrived. 3 submissions.
+
 ## 13. Risks and open questions
 
 - **Submission limits.** Misha allows 200 submissions per user per hour. Upstream Slurm's throttle counts an array once, and YCRC's plugin is probably the same (section 12). If it counted tasks, incremental `submit` would still finish a large sweep, slowly.

@@ -241,9 +241,14 @@ class RunView:
 
     @property
     def results_dir(self) -> Path | None:
-        if self._st.attempt is None:
-            return None
-        return results_folder(self._owner.project, self._owner.collection, self._st)
+        """The latest attempt's results folder; for a run never submitted, the one its next attempt
+        will use (so a script can skip runs whose results already exist)."""
+        st, c = self._st, self._owner.collection
+        if st.attempt is None:
+            if st.run not in c or c.results is None:
+                return None
+            return self._owner.project.resolve(c.results_dir(c.run(st.run), st.next_attempt))
+        return results_folder(self._owner.project, c, st)
 
     @property
     def metrics(self) -> dict[str, Any]:

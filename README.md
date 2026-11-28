@@ -5,177 +5,159 @@
   <a href="https://github.com/Awni00/slurmkit/actions/workflows/docs.yml"><img src="https://github.com/Awni00/slurmkit/actions/workflows/docs.yml/badge.svg" alt="Docs"></a>
   <a href="https://github.com/Awni00/slurmkit/actions/workflows/publish.yml"><img src="https://github.com/Awni00/slurmkit/actions/workflows/publish.yml/badge.svg" alt="Publish"></a>
   <a href="https://pypi.org/project/slurmkit/"><img src="https://img.shields.io/pypi/v/slurmkit" alt="PyPI version"></a>
-  <!-- <img src="https://img.shields.io/pypi/pyversions/slurmkit" alt="PyPI - Python Version"> -->
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
 </p>
 
 <p align="center">
-  <a href="#installation">Install</a> •
-  <a href="#quick-start">Quick Start</a> •
-  <a href="#features">Features</a> •
-  <a href="https://awni00.github.io/slurmkit">Docs</a> •
-  <a href="https://deepwiki.com/Awni00/slurmkit">DeepWiki</a>
+  <a href="#install">Install</a> •
+  <a href="#quick-start">Quick start</a> •
+  <a href="#scripting-retries">Scripting retries</a> •
+  <a href="https://awni00.github.io/slurmkit">Docs</a>
 </p>
 
 ---
 
-<!-- # slurmkit -->
+**slurmkit** submits and tracks experiment sweeps on SLURM clusters. You define a *collection* of runs in a Python file next to your code; slurmkit submits them as job arrays, tells you which runs succeeded and why the others failed, resubmits the ones you choose, and collects params and metrics into one table.
 
-**slurmkit** defines, submits and tracks SLURM experiments. A *collection* is a set of runs (a sweep, an ablation, a batch of evaluations): you describe it once, in a Python file or a YAML spec, and slurmkit writes the job scripts, submits them, keeps every attempt's state, and tells you what finished, what failed and why.
+- **Define** a sweep in a `collection.py`: runs, the command, resources, and where results go.
+- **Submit** safely: rerunning `submit` only submits runs that were never submitted.
+- **Track** one status per run: `ok`, `timeout`, `oom`, `error`, `no_result` (finished without writing its result), `preempted`, …
+- **Resubmit** by status, by run, or because the definition changed, with new resources.
+- **Script** anything smarter (more memory after an OOM, resume after a timeout) in a few lines of Python.
+- **Collect** params, status and metrics into CSV, JSON or a pandas DataFrame.
+- **Notify** Slack, Discord, a webhook or any shell command when a submission's jobs end.
 
-- **Define** a sweep in a `collection.py` next to your code, or a YAML spec.
-- **Plan and submit**: re-running is safe, and only runs that are new get submitted.
-- **Track** state from `sacct`/`squeue`, including the real cause of a failure (TIMEOUT, OUT_OF_MEMORY, NODE_FAIL).
-- **Resubmit** by state, with extra parameters (e.g. `resume=true`).
-- **Export** params, states, runtimes and your metrics to CSV/JSON for pandas.
-- **Notify** Slack, Discord, email or a webhook when jobs fail or a collection finishes.
+No server and no database: state is a folder of small files that are written once and never edited, so several login nodes and hundreds of jobs ending at once cannot corrupt it. Python 3.10+, and nothing outside the standard library (`tomli` on 3.10).
 
-## Installation
+## Install
 
 ```bash
 pip install slurmkit
-# or the latest from GitHub
-pip install git+https://github.com/Awni00/slurmkit.git
 ```
 
-Python 3.10+. Optional: `pip install "slurmkit[wandb]"` for `slurmkit clean wandb`.
+Install it on the cluster, in the environment your jobs use (they import `slurmkit` to report results). `pip install "slurmkit[pandas]"` adds pandas for `.frame()`.
 
 ## Quick start
 
-```bash
-cd your-project
-slurmkit init --yes                                   # creates .slurmkit/config.yaml
-slurmkit spec-template --python -o experiments/lr-sweep/collection.py
-```
+In your project, on the cluster's login node:
 
-Edit the collection file:
+```bash
+slurmkit init --account my-lab --partition day      # writes .slurmkit/config.toml
+slurmkit new experiments/lr-sweep/collection.py     # a starter definition to edit
+```
 
 ```python
 # experiments/lr-sweep/collection.py
-from slurmkit import Collection, Run, grid
+from slurmkit import Collection, Resources, Run, grid
 
 COLLECTION = Collection(
-    name="lr-sweep/v1",
-    description="Learning rate x batch size, 3 seeds",
-    command=["python", "train.py", "--out", "{results_dir}"],   # params are appended as --flags
-    slurm={"partition": "gpu", "time": "04:00:00", "gres": "gpu:1"},
-    setup=["module load miniconda", "conda activate research"],
-    results="results/{collection}/{run_id}",
-    done_when="final_summary.json",   # runs that wrote this are skipped
-    metrics="metrics.json",           # read by `collections export`
+    name="lr-sweep",
+    command=["python", "experiments/lr-sweep/train.py"],    # params are appended as --flags
+    resources=Resources(time="01:00:00", mem="8G", cpus=4),
+    results="results/{collection}/{run}",                    # one folder per run
+    done="final.json",                                       # the file that means "this run succeeded"
+    metrics="metrics.json",
     runs=[
-        Run(f"lr{lr}_bs{bs}_s{seed}", {"lr": lr, "bs": bs, "seed": seed})
-        for lr, bs, seed in grid([1e-3, 1e-2], [32, 64], range(3))
+        Run(f"{p['optimizer']}-lr{p['lr']:g}-s{p['seed']}", p)
+        for p in grid(optimizer=["sgd", "adam"], lr=[1e-3, 1e-2], seed=range(2))
     ],
 )
+```
+
+The script reports through `slurmkit.job()`:
+
+```python
+import slurmkit
+
+job = slurmkit.job()                 # results folder, attempt number, stop signals
+...                                  # train
+job.log_metrics(loss=loss)           # metrics.json in the run's results folder
+job.done(loss=loss)                  # final.json: this run succeeded
 ```
 
 Then:
 
 ```bash
-slurmkit plan experiments/lr-sweep/collection.py      # what would change (read-only)
-slurmkit submit experiments/lr-sweep/collection.py    # write scripts for new runs, submit them
-slurmkit status lr-sweep/v1                           # progress summary
-slurmkit collections show lr-sweep/v1 --state failed  # per-job table
-slurmkit resubmit lr-sweep/v1 --filter timeout --extra-params resume=true
-slurmkit collections export lr-sweep/v1 -o runs.csv   # params, states, runtimes, metrics
+slurmkit submit experiments/lr-sweep/collection.py --dry-run   # what would be submitted
+slurmkit submit experiments/lr-sweep/collection.py             # one array of 8 tasks
+slurmkit show lr-sweep                                         # one row per run
 ```
 
-Add a value to the grid and run `submit` again: only the new runs are submitted. See [Python Collections](docs/python-collections.md).
-
-### YAML specs
-
-The same sweep as a YAML spec plus a Jinja template still works:
+```text
+run              status  att  job        time  exit  loss    w
+sgd-lr0.001-s0   ok      1    4024916_0  1s    0     0.6067  2.221
+sgd-lr0.001-s1   ok      1    4024916_1  9s    0     0.6246  2.21
+sgd-lr0.01-s0    ok      1    4024916_2  9s    0     0       3
+sgd-lr0.01-s1    ok      1    4024916_3  9s    0     0       3
+adam-lr0.001-s0  error   1    4024916_4  1s    1
+adam-lr0.001-s1  error   1    4024916_5  1s    1
+adam-lr0.01-s0   error   1    4024916_6  1s    1
+adam-lr0.01-s1   error   1    4024916_7  1s    1
+```
 
 ```bash
-slurmkit spec-template -o experiments/exp1/job_spec.yaml
-slurmkit generate experiments/exp1/job_spec.yaml --into exp1
-slurmkit submit exp1
+slurmkit logs lr-sweep adam-lr0.001-s0 --tail 20     # read the error, fix the bug
+slurmkit resubmit lr-sweep --status failed           # a second attempt of the 4 failed runs
+slurmkit results lr-sweep -o runs.csv                # params, status, metrics: one row per run
 ```
 
-Generating again into the same collection skips parameter combinations that are already there. See [Job Generation](docs/job-generation.md).
+Add a value to the grid and run `submit` again: only the new runs are submitted. [Getting started](docs/getting-started.md) walks through this example step by step.
+
+## Scripting retries
+
+`resubmit` takes simple selectors (`--runs`, `--status`, `--changed`) and absolute resources (`--set mem=32G`). Anything that depends on the previous attempt is a short script:
+
+```python
+import slurmkit
+
+c = slurmkit.load("lr-sweep")
+
+# Out of memory: 1.5x what each run's last attempt had (8G, then 12G, then 18G).
+c.submit([r for r in c.runs if r.status == "oom"], resources=lambda r: r.resources.scaled(mem=1.5))
+
+# Timed out: resume from the checkpoint with twice the time, at most 4 attempts.
+c.submit([r for r in c.runs if r.status == "timeout" and r.attempt < 4],
+         resources=lambda r: r.resources.scaled(time=2), resume=True)
+
+c.frame()   # params, status and metrics as a pandas DataFrame
+```
+
+See [Scripting](docs/scripting.md).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `slurmkit init [--yes]` | Create `.slurmkit/config.yaml` |
-| `slurmkit spec-template [--python]` | Write a starter YAML spec or `collection.py` |
-| `slurmkit plan <collection.py\|spec>` | Show what generate/submit would change |
-| `slurmkit generate <collection.py\|spec>` | Write job scripts and track them |
-| `slurmkit submit <collection\|collection.py>` | Submit runs that were never submitted |
-| `slurmkit status <collection>` | Progress summary (refreshes from SLURM) |
-| `slurmkit resubmit <collection> --filter STATE` | Resubmit by state: failed, timeout, oom, preempted, ... |
-| `slurmkit collections list\|show\|analyze\|export\|refresh\|cancel\|delete` | Inspect and manage collections |
-| `slurmkit notify job\|collection-final\|test` | Send notifications |
-| `slurmkit sync [--push]` | Share job states across clusters through git |
-| `slurmkit clean outputs\|wandb` | Delete logs/runs of jobs that failed quickly |
+| `slurmkit init` | Create `.slurmkit/config.toml` (account, partition, where state and logs live) |
+| `slurmkit new PATH` | Write a starter `collection.py` |
+| `slurmkit submit PATH [--dry-run]` | Submit runs that were never submitted, as job arrays |
+| `slurmkit run PATH RUN` | Run one run here, in the foreground (for debugging; records nothing) |
+| `slurmkit status [NAME]` | One line per collection, or a summary of one |
+| `slurmkit show NAME [--status ...]` | One row per run: status, attempt, job, runtime, exit code, metrics |
+| `slurmkit logs NAME RUN` | The log of a run's latest attempt |
+| `slurmkit resubmit NAME --status/--runs/--changed [--set ...] [--resume]` | New attempts of the selected runs |
+| `slurmkit results NAME [-o runs.csv]` | Params, status and metrics as CSV or JSON |
+| `slurmkit cancel NAME [--runs ...]` | Cancel queued and running runs |
+| `slurmkit notify routes\|test\|final` | List routes, send a test message, or send a summary now |
+| `slurmkit doctor [--job]` | Check this cluster and project against slurmkit's assumptions |
 
-Every command has `--help`. Commands that take a collection name also accept its `collection.py`. `status`, `show` and `analyze` take `--no-refresh` to skip SLURM, and `--json` for scripts. Run `slurmkit` alone for an interactive command picker.
+`NAME` is the collection's name or the path of its definition file. Every command takes `--json`.
 
-## Concepts
+## For AI agents
 
-- **Collection**: a named set of jobs, stored in `.slurmkit/collections/<name>.yaml`. Names can be nested (`lr-sweep/v1`).
-- **Run / job**: one entry of the collection; it maps to one SLURM job script.
-- **Attempt**: each submission of a job. Resubmitting adds an attempt, so the history is kept.
-- **State**: `pending`, `running`, `completed`, `failed`, `unknown` or `not_submitted`, plus the raw SLURM state (e.g. `TIMEOUT`).
-
-Job scripts and logs live under `jobs_dir` (default `.jobs/<collection>/job_scripts` and `.../logs`).
-
-## Configuration
-
-`.slurmkit/config.yaml` (created by `slurmkit init`):
-
-```yaml
-jobs_dir: .jobs/
-slurm_defaults:          # merged under each collection's slurm args
-  partition: gpu
-  time: "24:00:00"
-  mem: 16G
-slurm:
-  command_timeout: 60    # seconds before an sbatch/sacct call is abandoned
-  cluster_name: null     # tags attempts per cluster (auto-detected if empty)
-export:
-  metrics_path: null     # e.g. "results/{job_name}/metrics.json" for YAML collections
-ui:
-  mode: auto             # plain | rich | auto
-notifications:
-  routes:
-    - name: team_slack
-      type: slack
-      url: "${SLACK_WEBHOOK_URL}"
-      events: [job_failed, collection_failed]
-```
-
-slurmkit finds the project by walking up from the current directory to the nearest `.slurmkit/`. See [Configuration](docs/configuration.md).
-
-## Notifications
-
-Add `notify=True` to a Python collection (or the trap below to a template) to report failures and a final summary:
-
-```bash
-trap 'rc=$?; slurmkit notify job --job-id "$SLURM_JOB_ID" --exit-code "$rc"; slurmkit notify collection-final --job-id "$SLURM_JOB_ID" --trigger-exit-code "$rc"; exit "$rc"' EXIT
-```
-
-See [Notifications](docs/notifications.md).
-
-## Try it without a cluster
-
-`examples/demo_project` has a demo sweep defined both ways and a script that builds fixture collections in every state:
-
-```bash
-cd examples/demo_project
-pip install -e ../..
-./setup_dummy_jobs.py --include-non-terminal
-slurmkit collections list
-slurmkit status fixtures/mixed_30 --no-refresh
-slurmkit collections analyze fixtures/mixed_30 --no-refresh
-slurmkit plan experiments/hyperparameter_sweep/collection.py
-```
+[`skills/slurmkit/`](skills/slurmkit/SKILL.md) is a skill for coding agents (Claude Code, Codex, …): writing a `collection.py` from an experiment script, triaging failures by status, resubmitting with a script, and guardrails for shared clusters. Install it with `npx skills add Awni00/slurmkit --skill slurmkit`, or copy the folder into your agent's skills folder.
 
 ## Documentation
 
-[awni00.github.io/slurmkit](https://awni00.github.io/slurmkit/): [Getting Started](docs/getting-started.md) · [Python Collections](docs/python-collections.md) · [Job Generation](docs/job-generation.md) · [Collections](docs/collections.md) · [Configuration](docs/configuration.md) · [Notifications](docs/notifications.md) · [Cross-Cluster Sync](docs/sync.md) · [CLI Reference](docs/cli-reference.md)
+[awni00.github.io/slurmkit](https://awni00.github.io/slurmkit/):
+[Getting started](docs/getting-started.md) ·
+[Defining a collection](docs/defining-collections.md) ·
+[Tracking and resubmitting](docs/tracking.md) ·
+[Scripting](docs/scripting.md) ·
+[Notifications](docs/notifications.md) ·
+[Configuration and clusters](docs/configuration.md) ·
+[CLI reference](docs/cli-reference.md) ·
+[Coming from 0.1](docs/coming-from-0.1.md)
 
 ## Development
 

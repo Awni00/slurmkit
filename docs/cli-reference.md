@@ -1,318 +1,209 @@
-# CLI Reference
+# CLI reference
 
-Every command has `--help`. Running `slurmkit` with no command on a terminal opens an interactive command picker (`slurmkit home` does the same).
-
-## Global options
-
-```bash
-slurmkit [--config PATH] [--ui plain|rich|auto] [--nointeractive] <command> ...
+```
+slurmkit [--version] COMMAND ...
 ```
 
-| Option | Description |
+| Command | What it does |
 |---|---|
-| `--config PATH` | Use this config file instead of `.slurmkit/config.yaml` |
-| `--ui plain\|rich\|auto` | Output style (overrides `ui.mode`) |
-| `--nointeractive` | Never prompt; a missing argument becomes an error |
-| `--version` | Print the version |
+| `init` | create `.slurmkit/config.toml` |
+| `new` | write a starter `collection.py` |
+| `submit` | submit runs that were never submitted |
+| `resubmit` | submit new attempts of selected runs |
+| `run` | run one run here, in the foreground |
+| `status` | one line per collection, or a summary of one |
+| `show` | one row per run |
+| `logs` | a run's log |
+| `results` | params, status and metrics as CSV or JSON |
+| `cancel` | cancel queued and running runs |
+| `notify` | list routes, send a test message, or send a summary now |
+| `doctor` | check the cluster and project |
 
-Global options go before the command: `slurmkit --nointeractive submit exp1 -y`.
+## Common to every command
 
-## Conventions
+- **`TARGET`** is a collection's name or the path of its definition file. Use `PATH:NAME` when the file defines several collections. A name is found through the definition file recorded at its last submission, so a collection that was never submitted needs its path.
+- **`--runs`** and **`--status`** take several values, separated by spaces or commas: `--runs a b` or `--runs a,b`.
+- **`--json`** prints machine-readable output instead of text.
+- **`--no-color`** turns off colour (also off when the output is not a terminal, or `NO_COLOR` is set).
+- **Errors** are one line on stderr, starting `slurmkit: error:`. Exit codes: 0 success, 1 an error, 2 a usage error (an unknown option or a missing argument).
+- Commands run from anywhere in the project: slurmkit walks up to the nearest `.slurmkit/`.
 
-- **Collection arguments.** Commands that take a collection name also accept the path to its `collection.py`.
-- **Confirmations.** `-y` / `--yes` skips the prompt. Confirmations of destructive actions default to No. Without a terminal (or with `--nointeractive`), `collections cancel`, `collections delete`, `clean outputs` and `clean wandb` refuse to run unless `-y` is given. Declining a confirmation exits with status 1.
-- **Dry runs.** `--dry-run` previews and writes nothing, e.g. `[dry-run] Would submit 6 job(s).`
-- **Validated choices.** Options with a fixed set of values (`--ui`, `--filter`, `--state`, `--format`, ...) reject anything else and suggest the closest value.
-- **Errors.** Errors are reported on an `Error:` line. Exit status is 2 for usage errors (bad option, missing argument) and 1 for other failures. Set `SLURMKIT_DEBUG=1` for a traceback.
-- **SLURM refresh.** `status`, `collections show` and `collections analyze` refresh states from `sacct` first. If SLURM cannot be reached they print one warning (`Could not refresh from SLURM: ... Showing states saved 3m ago.`) and use the saved states. `--no-refresh` skips the query.
+## Commands
 
-## Project setup
+### `init`
 
-### `slurmkit init`
+Create `.slurmkit/config.toml` (and `.slurmkit/.gitignore`) in the project root. Never prompts. See [Configuration](configuration.md).
 
-Create `.slurmkit/config.yaml` in the current directory.
-
-```bash
-slurmkit init [--yes] [--force]
+```
+slurmkit init [--account ACCOUNT] [--partition PARTITION] [--state-dir STATE_DIR] [--log-dir LOG_DIR] [--force] [path]
 ```
 
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `-y`, `--yes`, `--defaults` | Write the default configuration without prompting |
-| `--force` | Overwrite an existing config file |
+| `PATH` | project folder (default: here) |
+| `--account ACCOUNT` | SLURM account for every job |
+| `--partition PARTITION` | default partition |
+| `--state-dir STATE_DIR` | where facts live (default .slurmkit/state) |
+| `--log-dir LOG_DIR` | where logs live (default .slurmkit/logs) |
+| `--force` | overwrite an existing config |
 
-Without a terminal, `init` writes the defaults.
+### `new`
 
-### `slurmkit spec-template`
+Write a starter `collection.py`. Its command points at `train.py` in the same folder, relative to the project root. See [Defining a collection](defining-collections.md).
 
-Write a commented starter file: a YAML spec, or a `collection.py` with `--python`.
-
-```bash
-slurmkit spec-template [--python] [--name NAME] [-o PATH] [--force]
+```
+slurmkit new [--name NAME] [--force] path
 ```
 
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `--python` | Write a Python collection file instead of a YAML spec |
-| `--name NAME` | Collection name used in the `--python` template (default `my-sweep/v1`) |
-| `-o`, `--output PATH` | Where to write (default `job_spec.yaml`, or `collection.py` with `--python`) |
-| `--force` | Overwrite an existing file |
+| `PATH` | file (…/collection.py) or folder |
+| `--name NAME` | collection name (default: the folder name) |
+| `--force` | overwrite an existing file |
 
-```bash
-slurmkit spec-template --python --name lr-sweep/v1 -o experiments/lr-sweep/collection.py
-slurmkit spec-template -o experiments/exp1/job_spec.yaml
+### `submit`
+
+Submit every run that was never submitted, as job arrays (one per set of identical resources), plus a finalizer when a notification route is set. Runs already submitted are skipped, so `submit` is safe to rerun after adding runs.
+
+```
+slurmkit submit [--runs RUNS [RUNS ...]] [--dry-run] target
 ```
 
-### `slurmkit config`
-
-```bash
-slurmkit config show [--json]   # print the merged configuration
-slurmkit config edit            # open the config file in $EDITOR
-slurmkit config wizard          # edit common settings with prompts
-```
-
-### `slurmkit migrate`
-
-Rewrite old local state into the current layout (`.slurm-kit/` → `.slurmkit/`, `.job-collections/` → `.slurmkit/collections/`, spec `output_dir` / `logs_dir` → `job_subdir`). Backups go to `.slurmkit/backups/`.
-
-```bash
-slurmkit migrate
-```
-
-### `slurmkit install-skill`
-
-Install the slurmkit agent skill with `npx skills add`.
-
-```bash
-slurmkit install-skill [-y]
-```
-
-## Defining and submitting
-
-### `slurmkit plan`
-
-Show what `generate` / `submit` would change. Read-only.
-
-```bash
-slurmkit plan SOURCE [--into NAME] [--json]
-```
-
-`SOURCE` is a `collection.py` or a YAML spec. `--into` is required for YAML specs.
-
-For a `collection.py`, runs are grouped as **new** (not tracked yet), **done** (new, but the `done_when` file exists), **tracked** (with their states), **changed** (tracked, but params differ from the file), **stale** (the last attempt ran with older params; `resubmit --filter stale`) and **removed** (tracked, no longer in the file). Warnings about unknown `{placeholders}` are printed too. For a YAML spec, `plan` lists the jobs that would be generated and how many are already in the collection.
-
-```bash
-slurmkit plan experiments/lr-sweep/collection.py
-slurmkit plan experiments/exp1/job_spec.yaml --into exp1 --json
-```
-
-### `slurmkit generate`
-
-Write job scripts for a `collection.py` or YAML spec and track them in a collection. Re-running is safe: jobs already in the collection are not added again.
-
-```bash
-slurmkit generate SOURCE [--into NAME] [--dry-run] [-y] [--update] [--allow-duplicates] [--force]
-```
-
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `--into NAME` | Target collection. Required for YAML specs; for a `.py` file, picks one of several collections or overrides the name |
-| `--dry-run` | Preview without writing scripts |
-| `-y`, `--yes` | Skip the confirmation prompt |
-| `--update` | Make tracked runs follow changed params (`.py` files). Unsubmitted runs get a new script; submitted attempts are never rewritten, so resubmit to run the new params |
-| `--allow-duplicates` | Add jobs even if the same params are already in the collection (YAML specs) |
-| `--force` | Overwrite job scripts tracked by another collection |
+| `TARGET` | definition file (or collection name) |
+| `--runs RUNS ...` | only these runs (comma or space separated) |
+| `--dry-run` | show the arrays, submit nothing, record nothing |
 
-For YAML specs, combinations already in the collection are skipped and counted (`Already in collection (same params, skipped): N`). If the scripts would overwrite scripts tracked by a different collection, `generate` stops; use another `job_subdir` or pass `--force`.
+### `resubmit`
 
-```bash
-slurmkit generate experiments/lr-sweep/collection.py
-slurmkit generate experiments/lr-sweep/collection.py --update
-slurmkit generate experiments/exp1/job_spec.yaml --into exp1 --dry-run
+Submit a new attempt of the runs that match every selector given (`--runs`, `--status`, `--changed`; at least one). Active runs are skipped. See [Tracking and resubmitting](tracking.md#resubmitting).
+
+```
+slurmkit resubmit [--runs RUNS [RUNS ...]] [--status STATUS [STATUS ...]] [--changed] [--set KEY=VALUE [KEY=VALUE ...]] [--resume] [--dry-run] target
 ```
 
-### `slurmkit submit`
-
-Submit a collection's jobs with `sbatch`.
-
-```bash
-slurmkit submit COLLECTION [--filter unsubmitted|all] [--delay SECONDS] [--dry-run] [-y] [--include-done] [--force]
-```
-
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `--filter unsubmitted\|all` | `unsubmitted` (default) submits jobs that were never submitted. `all` also resubmits submitted jobs, each as a new attempt |
-| `--delay SECONDS` | Wait between submissions |
-| `--dry-run` | Preview without submitting |
-| `-y`, `--yes` | Skip the confirmation prompt |
-| `--include-done` | Also submit runs whose `done_when` file exists (`.py` files) |
-| `--force` | Overwrite job scripts tracked by another collection (`.py` files) |
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `--runs RUNS ...` | these runs |
+| `--status STATUS ...` | runs with these statuses: timeout, oom, error, no_result, setup, cancelled, preempted, node_fail, ok, or failed (any of them but ok) |
+| `--changed` | runs whose definition changed since their last submission |
+| `--set KEY=VALUE ...` | resources for the new attempts, e.g. mem=64G time=08:00:00 |
+| `--resume` | mark the new attempts as resuming (slurmkit.job().resuming) |
+| `--dry-run` | show the arrays, submit nothing, record nothing |
 
-Given a `collection.py`, `submit` first writes scripts for new runs (like `generate`), then submits every run that was never submitted and is not done. Each job ID is written to a journal as soon as sbatch returns it, so an interrupted or killed submit loses nothing. Use `--into NAME` when the file defines several collections. New attempts are recorded as `PENDING`.
+### `run`
 
-```bash
-slurmkit submit experiments/lr-sweep/collection.py --dry-run
-slurmkit submit exp1 -y --delay 1
+Run one run here, in the foreground, through the same wrapper a job uses, for debugging. Records nothing; results go to a scratch folder that is deleted afterwards. Exits with the run's exit code.
+
+```
+slurmkit run [--real-results] [--keep] target run
 ```
 
-### `slurmkit resubmit`
-
-Resubmit jobs selected by state, or one job by SLURM job ID. Each resubmission is a new attempt on the job.
-
-```bash
-slurmkit resubmit [COLLECTION] [--filter STATE] [--job-id ID] [--extra-params K=V,...] [--dry-run] [-y]
-```
-
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `--filter STATE` | `failed` (default), `pending`, `running`, `completed`, `unknown`, `preempted`, `timeout`, `cancelled`, `node_fail`, `out_of_memory` / `oom`, `stale` (ran with params the collection no longer has, after `generate --update`), or `all` |
-| `--job-id ID` | Resubmit the job that has this tracked SLURM job ID |
-| `--extra-params K=V,...` | Extra parameters for the regenerated scripts (appended as flags for Python collections) |
-| `--extra-params-file FILE` | Python file with `get_extra_params(context) -> dict` (`--extra-params-function` to rename) |
-| `--select-file FILE` | Python file with `should_resubmit(context) -> bool` (`--select-function` to rename) |
-| `--template PATH` | Template for regenerated scripts (YAML collections) |
-| `--submission-group LABEL` | Label for this batch of resubmissions |
-| `--regenerate / --no-regenerate` | Re-render scripts before submitting (default), or reuse the existing scripts |
-| `--dry-run` | Preview without submitting |
-| `-y`, `--yes` | Skip the confirmation prompt |
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `RUN` | the run's id |
+| `--real-results` | write to the run's real results folder |
+| `--keep` | keep the scratch folder |
 
-`failed` matches every failure. The specific filters (`timeout`, `oom`, `preempted`, ...) match the job's resolved state only: `--filter oom` does not pick a job that completed even if one of its steps ran out of memory.
+### `status`
 
-With `--job-id`, the collection is found automatically; pass `COLLECTION` too if the ID appears in several collections. `--filter` is checked against that job's latest state. `--select-file` is not supported with `--job-id`.
+Without a target: one line per collection with state. With one: the counts by status, the failed runs, the `resubmit` command for them, and warnings (changed runs, moved `HEAD`, failed notifications).
 
-```bash
-slurmkit resubmit exp1 --filter failed --dry-run
-slurmkit resubmit exp1 --filter timeout --extra-params resume=true
-slurmkit resubmit --job-id 123456 --no-regenerate -y
+```
+slurmkit status [target]
 ```
 
-## Inspecting
-
-### `slurmkit status`
-
-Progress summary for one collection.
-
-```bash
-slurmkit status COLLECTION [--json] [--no-refresh]
-```
-
-### `slurmkit collections list`
-
-All tracked collections with job counts. Uses saved states (no SLURM query).
-
-```bash
-slurmkit collections list [--json]
-```
-
-### `slurmkit collections show`
-
-Summary and per-job table.
-
-```bash
-slurmkit collections show COLLECTION [--state STATE] [--json] [--no-refresh]
-```
-
-`--state` is one of `all` (default), `pending`, `running`, `completed`, `failed`, `unknown`, `not_submitted`. The columns and pager are set in config (`ui.columns.collections_show`, `ui.collections_show.pager`). In `--json` output each job has `effective_raw_state` with the `sacct` rows the state was derived from.
-
-### `slurmkit collections analyze`
-
-Success and failure rates by parameter value.
-
-```bash
-slurmkit collections analyze COLLECTION [--param NAME ...] [--min-support N] [--top-k N] [--json] [--no-refresh]
-```
-
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `--param NAME` | Only analyze these parameters (repeatable) |
-| `--min-support N` | Minimum number of jobs for a value to be highlighted (default 3) |
-| `--top-k N` | Number of risky and stable values to show (default 10) |
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
 
-### `slurmkit collections export`
+### `show`
 
-One row per job, as CSV, TSV or JSON.
+One row per run: status, attempt, job id, runtime, exit code and the first metrics. A `*` marks runs whose definition changed.
 
-```bash
-slurmkit collections export COLLECTION [-f csv|tsv|json] [-o FILE] [--attempt-mode latest|primary] [--metrics TEMPLATE] [--refresh]
+```
+slurmkit show [--status STATUS [STATUS ...]] [--runs RUNS [RUNS ...]] [--params] [--metrics N] target
 ```
 
-| Option | Description |
+| Argument | Meaning |
 |---|---|
-| `-f`, `--format` | `csv` (default), `tsv` or `json` |
-| `-o`, `--output FILE` | Write to a file instead of stdout |
-| `--attempt-mode` | Export each job's `latest` attempt (default) or its `primary` (first) attempt |
-| `--metrics TEMPLATE` | Per-job metrics file, e.g. `results/{job_name}/metrics.json`. Placeholders: `job_name`, `job_id`, `collection`, `results_dir`, any param. Default: the collection's `metrics` (Python) or config `export.metrics_path` |
-| `--refresh` | Refresh states from SLURM first (export uses saved states by default) |
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `--status STATUS ...` | only these statuses (ok, failed, active, running, timeout, …) |
+| `--runs RUNS ...` | only these runs |
+| `--params` | add a column per param |
+| `--metrics N` | metric columns to show (default 4) |
 
-CSV/TSV columns: `collection`, `job_name`, `job_id`, `attempt`, `attempts`, `state`, `raw_state`, `done`, `runtime_s`, `submitted_at`, `started_at`, `completed_at`, `output_path`, `results_dir`, `tags`, then `param.<name>` and `metric.<name>`. Base columns that are empty for every job are left out. Nested metrics are joined with dots. JSON output keeps `params` and `metrics` as nested objects.
+### `logs`
 
-### `slurmkit collections refresh`
+Print a run's log: the latest attempt's, or `--attempt N`'s. On SLURM, the scheduler's own messages for the task follow.
 
-Update saved job states from SLURM.
-
-```bash
-slurmkit collections refresh COLLECTION
-slurmkit collections refresh --all
+```
+slurmkit logs [--attempt N] [-n N] [--path] target run
 ```
 
-If `sacct` fails, `refresh` prints the error and exits with status 1. Only attempts submitted on the current cluster are queried (see `slurm.cluster_name` in [Configuration](configuration.md)).
+| Argument | Meaning |
+|---|---|
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `RUN` | the run's id |
+| `--attempt N` | this attempt's log (default: the latest) |
+| `-n N`, `--tail N` | last N lines |
+| `--path` | print the log's path only |
 
-## Managing
+### `results`
 
-### `slurmkit collections cancel`
+One row per run: `collection, run, status, slurm_state, exit_code, attempt, restart, job_id, start, end, runtime_s, changed, results, log`, then `param.*` and `metric.*`. Printed, or written with `-o`.
 
-`scancel` every pending or running job in a collection.
-
-```bash
-slurmkit collections cancel COLLECTION [--dry-run] [-y]
+```
+slurmkit results [-o OUTPUT] [--format {csv,json}] [--no-metrics] target
 ```
 
-`--dry-run` lists the jobs and writes nothing.
+| Argument | Meaning |
+|---|---|
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `-o OUTPUT`, `--output OUTPUT` | write to a file (format from its extension) |
+| `--format {csv,json}` | output format (default: from -o's extension, else csv) |
+| `--no-metrics` | leave out the metric.* columns |
 
-### `slurmkit collections delete`
+### `cancel`
 
-Delete a collection's tracking file. Job scripts and logs are kept.
+Cancel queued and running runs (all of them, or `--runs`). Asks for confirmation in a terminal. Finalizers are left to send their summaries.
 
-```bash
-slurmkit collections delete COLLECTION [-y]
+```
+slurmkit cancel [--runs RUNS [RUNS ...]] [-y] target
 ```
 
-### `slurmkit clean outputs`
+| Argument | Meaning |
+|---|---|
+| `TARGET` | collection name, or its definition file (PATH or PATH:NAME) |
+| `--runs RUNS ...` | only these runs |
+| `-y`, `--yes` | do not ask for confirmation |
 
-Delete the log files of failed jobs that ran for less than a threshold.
+### `notify`
 
-```bash
-slurmkit clean outputs COLLECTION [--threshold SECONDS] [--min-age DAYS] [--dry-run] [-y]
+`routes` lists the notification routes and where each is configured; `test` sends a test message; `final NAME` sends a summary of the whole collection now. See [Notifications](notifications.md).
+
+```
+slurmkit notify [--route ROUTE] {routes,test,final} [target]
 ```
 
-`--threshold` and `--min-age` default to `cleanup.threshold_seconds` (300) and `cleanup.min_age_days` (3) from the config.
+| Argument | Meaning |
+|---|---|
+| `{routes,test,final}` | routes: list them; test: send a test message; final: send a collection's summary now |
+| `TARGET` | for final: collection name, or its definition file (PATH or PATH:NAME) |
+| `--route ROUTE` | for test: only this route |
 
-### `slurmkit clean wandb`
+### `doctor`
 
-Delete short failed W&B runs. Needs the `wandb` package (`pip install "slurmkit[wandb]"`).
+Check this cluster and project against slurmkit's assumptions; `--job` also submits a small test job. See [Configuration and clusters](configuration.md#checking-a-cluster-slurmkit-doctor).
 
-```bash
-slurmkit clean wandb [--project NAME ...] [--entity NAME] [--threshold SECONDS] [--min-age DAYS] [--dry-run] [-y]
+```
+slurmkit doctor [--job] [--timeout TIMEOUT]
 ```
 
-Projects default to `wandb.default_projects` (or `$SLURMKIT_WANDB_PROJECT`), the entity to `wandb.entity`.
-
-### `slurmkit sync`
-
-Write this cluster's job states to `.slurmkit/sync/<hostname>.yaml`. See [Cross-Cluster Sync](sync.md).
-
-```bash
-slurmkit sync [--collection NAME ...] [--push]
-```
-
-`--push` commits only the sync file and pushes.
-
-## Notifications
-
-```bash
-slurmkit notify test [--route NAME ...] [--strict] [--dry-run]
-slurmkit notify job --job-id ID [--exit-code N] [--collection NAME] [--on failed|always] [--route NAME ...] [--tail-lines N] [--strict] [--dry-run]
-slurmkit notify collection-final --job-id ID [--trigger-exit-code N] [--collection NAME] [--route NAME ...] [--force] [--no-refresh] [--strict] [--dry-run]
-```
-
-`--collection` defaults to `$SLURMKIT_COLLECTION` (set in scripts generated from a `collection.py`), otherwise the collection is found by job ID. See [Notifications](notifications.md).
+| Argument | Meaning |
+|---|---|
+| `--job` | also submit a small test job and check what it records |
+| `--timeout TIMEOUT` | seconds to wait for the test job (default 600) |
