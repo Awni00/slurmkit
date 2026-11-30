@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes one small sweep from an empty project to a table of results: define it, try one run, submit it, find and fix a failure, resubmit, and collect the metrics. Every output below is from a real run of these commands on a SLURM cluster (Yale's Misha); only the project path (shortened to `~/my-project`) and the account name are changed. The project, bug included, is in the repository as [`examples/demo_project`](https://github.com/Awni00/slurmkit/tree/main/examples/demo_project).
+This page takes one small sweep from an empty project to a table of results: define it, try one run, submit it, find and fix a failure, resubmit, and collect the metrics. Every output below is from a real run of these commands on a SLURM cluster; only the project path (shortened to `~/my-project`) and the account name are changed. The project, bug included, is in the repository as [`examples/demo_project`](https://github.com/Awni00/slurmkit/tree/main/examples/demo_project).
 
 ## Install
 

@@ -72,7 +72,7 @@ slurmkit relies on a few properties of the cluster and its shared filesystem. `d
 slurmkit doctor
 ```
 
-On Yale's Misha, in the project from [Getting started](getting-started.md):
+On a cluster, in the project from [Getting started](getting-started.md) (paths shortened, cluster renamed):
 
 ```text
 ok python: ~/venv/bin/python3 (3.11.13)
@@ -81,7 +81,7 @@ ok config: valid
 ok slurm commands: sbatch, squeue, sacct, scancel, scontrol
 ok squeue: answered in 0.0s
 ok sacct (accounting): answered in 0.0s
--- slurm: version 24.11.7, cluster misha, KillWait 30 sec
+-- slurm: version 24.11.7, cluster mycluster, KillWait 30 sec
 ok array size: slurmkit splits arrays at 1000; the cluster allows 10000
 -- script size: batch scripts are capped at 50000 bytes (slurmkit keeps per-task details in a separate file)
 -- submission rate: 200 submissions per hour (an array counts as one with job_submit/throttle); `submit` stops cleanly at the limit and continues when rerun
@@ -111,7 +111,7 @@ ok job log: ~/my-project/.slurmkit/logs/_doctor/check-20261128-181001/a1.log
 
 ## Cluster behaviour worth knowing
 
-- **Arrays and limits.** Runs with the same resources are submitted as one job array, split at `max_array_size` tasks. Clusters often limit submissions per hour; an array counts as one submission on most (e.g. on Yale's Misha, 200 per hour). If `sbatch` refuses for that reason, `submit` stops and says how many runs are left; run it again later.
+- **Arrays and limits.** Runs with the same resources are submitted as one job array, split at `max_array_size` tasks. Clusters often limit submissions per hour (`doctor` shows the limit); an array counts as one submission on most. If `sbatch` refuses for that reason, `submit` stops and says how many runs are left; run it again later.
 - **Time limits.** At the limit, SLURM sends TERM, waits `KillWait` seconds (30 on most clusters), then kills the job. Use `signal_before_end` to get a warning early enough to save a checkpoint (see [Checkpoints](defining-collections.md#checkpoints-time-limits-and-preemption)).
 - **Code changes.** Queued jobs run the code as it is when they start. Pin code you are still editing (see [Code and paths](defining-collections.md#code-and-paths)).
 - **Login nodes are shared.** `slurmkit run` runs a run in the foreground: keep it to quick checks.
