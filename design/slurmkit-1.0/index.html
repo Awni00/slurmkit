@@ -1,0 +1,2434 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Submit and track experiment sweeps on SLURM clusters">
+      
+      
+      
+        <link rel="canonical" href="https://awni00.github.io/slurmkit/design/slurmkit-1.0/">
+      
+      
+        <link rel="prev" href="../../api/">
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/slurmkit-icon-512.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Design - slurmkit</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="black" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#slurmkit-10-design" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="slurmkit" class="md-header__button md-logo" aria-label="slurmkit" data-md-component="logo">
+      
+  <img src="../../assets/slurmkit-slime-logo.png" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            slurmkit
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Design
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="black" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+          <a href="javascript:void(0)" class="md-search__icon md-icon" title="Share" aria-label="Share" data-clipboard data-clipboard-text="" data-md-component="search-share" tabindex="-1">
+            
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9a3 3 0 0 0-3 3 3 3 0 0 0 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.15c-.05.21-.08.43-.08.66 0 1.61 1.31 2.91 2.92 2.91s2.92-1.3 2.92-2.91A2.92 2.92 0 0 0 18 16.08"/></svg>
+          </a>
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/Awni00/slurmkit" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Awni00/slurmkit
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../getting-started/" class="md-tabs__link">
+          
+  
+  
+  User Guide
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../cli-reference/" class="md-tabs__link">
+          
+  
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    <li class="md-tabs__item md-tabs__item--active">
+      <a href="./" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Design
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="slurmkit" class="md-nav__button md-logo" aria-label="slurmkit" data-md-component="logo">
+      
+  <img src="../../assets/slurmkit-slime-logo.png" alt="logo">
+
+    </a>
+    slurmkit
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/Awni00/slurmkit" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Awni00/slurmkit
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting started
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../defining-collections/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Defining a collection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tracking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tracking and resubmitting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../scripting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scripting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Notifications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration and clusters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../coming-from-0.1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Coming from 0.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cli-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Python API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-goal" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Goal
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-principles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Principles
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-core-concepts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Core concepts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-defining-a-collection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Defining a collection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Defining a collection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#inside-the-job" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inside the job
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-done-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The done file
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-state-on-disk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. State on disk
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. State on disk">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#fact-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fact files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deriving-state-the-fold" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deriving state (the fold)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-this-is-safe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why this is safe
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#scale" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scale
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-submitting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Submitting
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Submitting">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-job-wrapper" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The job wrapper
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-notifications" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Notifications
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-several-clusters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Several clusters
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-command-line-and-python-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Command line and Python API
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="9. Command line and Python API">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scripting-slurmkitload" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scripting: slurmkit.load
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#10-package-layout-full-rewrite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. Package layout (full rewrite)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-assumptions-to-verify-per-cluster-slurmkit-doctor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Assumptions to verify per cluster (slurmkit doctor)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#12-results-on-misha" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        12. Results on Misha
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="12. Results on Misha">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#run-4-the-10-implementation-2026-11-20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 4: the 1.0 implementation (2026-11-20)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-5-commands-and-notifications-2026-11-20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 5: commands and notifications (2026-11-20)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-6-draft-4-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 6: draft 4 (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-7-the-documentation-walkthrough-2026-11-28" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 7: the documentation walkthrough (2026-11-28)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#13-risks-and-open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13. Risks and open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#14-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        14. Decisions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#15-delivery-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        15. Delivery plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-goal" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Goal
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-principles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Principles
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-core-concepts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Core concepts
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-defining-a-collection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Defining a collection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Defining a collection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#inside-the-job" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inside the job
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-done-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The done file
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-state-on-disk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. State on disk
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. State on disk">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#fact-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fact files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deriving-state-the-fold" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deriving state (the fold)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-this-is-safe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why this is safe
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#scale" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scale
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-submitting" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Submitting
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Submitting">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-job-wrapper" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The job wrapper
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-notifications" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Notifications
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-several-clusters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Several clusters
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-command-line-and-python-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Command line and Python API
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="9. Command line and Python API">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scripting-slurmkitload" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scripting: slurmkit.load
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#10-package-layout-full-rewrite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. Package layout (full rewrite)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-assumptions-to-verify-per-cluster-slurmkit-doctor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Assumptions to verify per cluster (slurmkit doctor)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#12-results-on-misha" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        12. Results on Misha
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="12. Results on Misha">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#run-4-the-10-implementation-2026-11-20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 4: the 1.0 implementation (2026-11-20)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-5-commands-and-notifications-2026-11-20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 5: commands and notifications (2026-11-20)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-6-draft-4-2026-11-25" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 6: draft 4 (2026-11-25)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#run-7-the-documentation-walkthrough-2026-11-28" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run 7: the documentation walkthrough (2026-11-28)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#13-risks-and-open-questions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13. Risks and open questions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#14-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        14. Decisions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#15-delivery-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        15. Delivery plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="slurmkit-10-design">slurmkit 1.0 design<a class="headerlink" href="#slurmkit-10-design" title="Permanent link">&para;</a></h1>
+<p>Status: draft 4. Draft 3 was revised after a Fable review and three probe runs on Misha (section 12), with the open questions decided (section 14). Draft 4 (2026-11-25) simplifies resubmission and notifications after a second review (section 14, decisions 10–14). Supersedes the 0.2 storage model. No backwards compatibility with 0.x.</p>
+<h2 id="1-goal">1. Goal<a class="headerlink" href="#1-goal" title="Permanent link">&para;</a></h2>
+<p>A lightweight, pip-installable tool for researchers to define, submit and track experiments on SLURM clusters:</p>
+<p>define a sweep → submit → monitor → diagnose failures → resubmit with fixes → compare results → be notified.</p>
+<p>It must stay correct when it runs from several login nodes on a shared network filesystem, while hundreds of jobs finish at once, without a server and without relying on file locks or fine-grained timestamps.</p>
+<h2 id="2-principles">2. Principles<a class="headerlink" href="#2-principles" title="Permanent link">&para;</a></h2>
+<ol>
+<li><strong>SLURM is the source of truth for job state.</strong> slurmkit records only what SLURM cannot hold: run parameters, why each attempt was submitted, which job belongs to which run, results, and its own outcomes.</li>
+<li><strong>State is a set of immutable facts.</strong> Every fact is one file, written once, never edited, never deleted. Current state is derived by reading the facts and asking SLURM.</li>
+<li><strong>One filesystem primitive.</strong> "Create this name if it does not exist" (<code>link(2)</code> of a fully written temporary file). It gives both durable publishing and exclusive claims. No <code>flock</code>, no shared append-mode files, no ordering by timestamps.</li>
+<li><strong>Every decision that two processes could make differently is an exclusive name.</strong> Attempt numbers, the job an array is bound to, and each notification are claimed by <code>link</code>; the first process wins and everyone else reads the winner.</li>
+<li><strong>Fewer, larger submissions.</strong> A sweep is submitted as job arrays (one <code>sbatch</code> per group of runs with the same resources).</li>
+<li><strong>Let SLURM coordinate.</strong> The summary of a submission is sent by a tiny job that SLURM starts after that submission's jobs have ended (<code>--dependency=afterany</code>).</li>
+<li><strong>Mechanism, not policy.</strong> slurmkit makes attempts safe (claimed once, recorded, folded back into status). Which runs to retry, and with what, is a few lines of Python over <code>slurmkit.load(...)</code> (section 9), not a rule language in the definition.</li>
+</ol>
+<h2 id="3-core-concepts">3. Core concepts<a class="headerlink" href="#3-core-concepts" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Concept</th>
+<th>Responsibility</th>
+<th>Key fields</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Collection</strong></td>
+<td>The definition, in a Python file in the repo. Importing it has no side effects.</td>
+<td><code>name</code>, <code>command</code>, <code>resources</code>, <code>setup</code>, <code>results</code>, <code>done</code>, <code>metrics</code>, <code>max_parallel</code>, <code>signal_before_end</code>, <code>runs</code></td>
+</tr>
+<tr>
+<td><strong>Run</strong></td>
+<td>One unit of work with a stable id.</td>
+<td><code>id</code>, <code>params</code>, <code>resources</code> (overrides)</td>
+</tr>
+<tr>
+<td><strong>Attempt</strong></td>
+<td>One submission of a run, claimed by an <code>intent</code> fact.</td>
+<td><code>run</code>, <code>n</code>, <code>spec_hash</code>, <code>resources</code> (as submitted), <code>resume</code>, <code>reason</code>, <code>git</code>, <code>submission</code> (token, group)</td>
+</tr>
+<tr>
+<td><strong>Submission group</strong></td>
+<td>One array: the attempts submitted by one <code>sbatch</code>.</td>
+<td><code>token</code>, <code>g</code>, manifest (task → attempt), bind (array job id or void)</td>
+</tr>
+<tr>
+<td><strong>Observation</strong></td>
+<td>A state from one source.</td>
+<td><code>state</code> (normalized), <code>raw</code>, <code>exit_code</code>, <code>start</code>, <code>end</code>, <code>restart</code>, <code>source</code></td>
+</tr>
+<tr>
+<td><strong>Store</strong></td>
+<td>The only code that touches state files.</td>
+<td><code>publish(name, body) -&gt; bool</code>, <code>claim(name, body) -&gt; winner body</code>, <code>names()</code>, <code>read(name)</code></td>
+</tr>
+<tr>
+<td><strong>Backend</strong></td>
+<td>Talks to the scheduler.</td>
+<td><code>submit(script, array, name) -&gt; id</code>, <code>query(ids)</code>, <code>find(name, since)</code>, <code>cancel(ids)</code>; Slurm, local, fake</td>
+</tr>
+<tr>
+<td><strong>Status</strong></td>
+<td>One word per run, everywhere (CLI, JSON, CSV, API).</td>
+<td><code>ok</code>, <code>no_result</code>, <code>error</code>, <code>setup</code>, <code>timeout</code>, <code>oom</code>, <code>preempted</code>, <code>node_fail</code>, <code>cancelled</code> for a final attempt; <code>new</code>, <code>submitting</code>, <code>pending</code>, <code>running</code>, <code>finishing</code>, <code>unknown</code> otherwise; plus the raw <code>slurm_state</code></td>
+</tr>
+<tr>
+<td><strong>Job runtime</strong></td>
+<td>Imported by the job itself.</td>
+<td><code>run_id</code>, <code>attempt</code>, <code>restart</code>, <code>resuming</code>, <code>results_dir</code>, <code>log_metrics()</code>, <code>done()</code></td>
+</tr>
+<tr>
+<td><strong>Loaded collection</strong></td>
+<td><code>slurmkit.load(NAME_OR_PATH)</code>: the definition plus folded state, for scripts and agents.</td>
+<td><code>runs</code> (run views: status, resources, log, metrics), <code>submit(runs, resources=, resume=)</code>, <code>frame()</code></td>
+</tr>
+<tr>
+<td><strong>Notifier</strong></td>
+<td>Sends each submission's summary to Slack, Discord, a webhook or a shell command.</td>
+<td>one event, <code>final</code></td>
+</tr>
+</tbody>
+</table>
+<p>Not in 1.0: YAML/Jinja job specs, one script file per run, plugins, "primary vs latest" attempt modes, interactive pickers, W&amp;B cleanup, migration from 0.x, pushing to git, cross-cluster merging, archiving, Rich output, an email route (use the <code>command</code> route), AI-summary callbacks, <code>watch</code>.</p>
+<h2 id="4-defining-a-collection">4. Defining a collection<a class="headerlink" href="#4-defining-a-collection" title="Permanent link">&para;</a></h2>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># experiments/lr_sweep/collection.py</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">slurmkit</span><span class="w"> </span><span class="kn">import</span> <span class="n">Collection</span><span class="p">,</span> <span class="n">Run</span><span class="p">,</span> <span class="n">Resources</span><span class="p">,</span> <span class="n">grid</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">COLLECTION</span> <span class="o">=</span> <span class="n">Collection</span><span class="p">(</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">"lr-sweep-v1"</span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">command</span><span class="o">=</span><span class="p">[</span><span class="s2">"python"</span><span class="p">,</span> <span class="s2">"experiments/lr_sweep/train.py"</span><span class="p">],</span>   <span class="c1"># params appended as flags (rules below)</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">resources</span><span class="o">=</span><span class="n">Resources</span><span class="p">(</span><span class="n">partition</span><span class="o">=</span><span class="s2">"gpu"</span><span class="p">,</span> <span class="n">time</span><span class="o">=</span><span class="s2">"04:00:00"</span><span class="p">,</span> <span class="n">gpus</span><span class="o">=</span><span class="s2">"h100:1"</span><span class="p">,</span> <span class="n">mem</span><span class="o">=</span><span class="s2">"32G"</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>                        <span class="n">extra</span><span class="o">=</span><span class="p">[</span><span class="s2">"--qos=normal"</span><span class="p">]),</span>            <span class="c1"># extra: passed to sbatch as is</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">setup</span><span class="o">=</span><span class="p">[</span><span class="s2">"module load miniconda"</span><span class="p">,</span> <span class="s2">"conda activate research"</span><span class="p">],</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">results</span><span class="o">=</span><span class="s2">"results/</span><span class="si">{collection}</span><span class="s2">/</span><span class="si">{run}</span><span class="s2">"</span><span class="p">,</span>                   <span class="c1"># per-run folder; {attempt} allowed</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">done</span><span class="o">=</span><span class="s2">"final.json"</span><span class="p">,</span>                                      <span class="c1"># success file in the results folder</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">metrics</span><span class="o">=</span><span class="s2">"metrics.json"</span><span class="p">,</span>                                 <span class="c1"># written by job.log_metrics()</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">max_parallel</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span>                                        <span class="c1"># array throttle (%50)</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">signal_before_end</span><span class="o">=</span><span class="s2">"10m"</span><span class="p">,</span>                                <span class="c1"># USR1 10 minutes before the limit</span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">runs</span><span class="o">=</span><span class="p">[</span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>        <span class="n">Run</span><span class="p">(</span><span class="sa">f</span><span class="s2">"lr</span><span class="si">{</span><span class="n">lr</span><span class="si">:</span><span class="s2">g</span><span class="si">}</span><span class="s2">-bs</span><span class="si">{</span><span class="n">bs</span><span class="si">}</span><span class="s2">-s</span><span class="si">{</span><span class="n">seed</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="p">{</span><span class="s2">"lr"</span><span class="p">:</span> <span class="n">lr</span><span class="p">,</span> <span class="s2">"batch_size"</span><span class="p">:</span> <span class="n">bs</span><span class="p">,</span> <span class="s2">"seed"</span><span class="p">:</span> <span class="n">seed</span><span class="p">},</span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>            <span class="n">resources</span><span class="o">=</span><span class="n">Resources</span><span class="p">(</span><span class="n">mem</span><span class="o">=</span><span class="s2">"64G"</span><span class="p">)</span> <span class="k">if</span> <span class="n">bs</span> <span class="o">&gt;=</span> <span class="mi">256</span> <span class="k">else</span> <span class="kc">None</span><span class="p">)</span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>        <span class="k">for</span> <span class="n">lr</span><span class="p">,</span> <span class="n">bs</span><span class="p">,</span> <span class="n">seed</span> <span class="ow">in</span> <span class="n">grid</span><span class="p">([</span><span class="mf">1e-3</span><span class="p">,</span> <span class="mf">1e-2</span><span class="p">],</span> <span class="p">[</span><span class="mi">64</span><span class="p">,</span> <span class="mi">256</span><span class="p">],</span> <span class="nb">range</span><span class="p">(</span><span class="mi">3</span><span class="p">))</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="p">],</span>
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="p">)</span>
+</span></code></pre></div>
+<ul>
+<li>A definition file names its collection <code>COLLECTION</code>, or lists several in <code>COLLECTIONS</code>. A file with neither may define one <code>Collection</code> under any module-level name; with several such variables it must list them in <code>COLLECTIONS</code>.</li>
+<li>Collection names and run ids: <code>[A-Za-z0-9._+=-]</code>, at most 120 characters. Run ids are unique within the collection.</li>
+<li><strong>Command rendering.</strong> A list command gets one argument per param, in definition order. <code>flags=</code> on the collection picks the style:</li>
+<li><code>"kebab"</code> (default): <code>--batch-size 64</code> (underscores become dashes), <code>True</code> → <code>--use-amp</code>, a list → <code>--layers 2 4</code>, <code>False</code> and <code>None</code> → omitted.</li>
+<li><code>"as_is"</code>: the same with names unchanged (<code>--batch_size 64</code>).</li>
+<li><code>"hydra"</code>: <code>batch_size=64 use_amp=true layers=[2,4]</code>; <code>False</code> → <code>false</code>, <code>None</code> → <code>null</code>.</li>
+<li>Escape hatches for anything else (e.g. <code>--no-use-amp</code>): a format string (<code>"python train.py --lr {lr}"</code>) or a callable <code>run -&gt; list[str]</code>.</li>
+<li><code>spec_hash</code> = hash of the rendered command, merged resources, setup and results path. <code>submit</code>, <code>status</code> and <code>show</code> compare it with the latest attempt's; any difference is reported as <strong>changed</strong> (<code>resubmit --changed</code> reruns those runs).</li>
+<li><code>done</code> needs <code>results</code> (it is a file in the results folder), and <code>signal_before_end</code> needs <code>done</code> (section 6, the wrapper).</li>
+<li>Jobs run the working tree as it is when they <strong>start</strong>, not when they were submitted. The intent records the commit and dirty flag at submit time, and <code>status</code> warns when the tree changed since. Users who need pinned code point <code>command</code> at a snapshot.</li>
+</ul>
+<h3 id="inside-the-job">Inside the job<a class="headerlink" href="#inside-the-job" title="Permanent link">&para;</a></h3>
+<p>The wrapper exports <code>SLURMKIT_COLLECTION</code>, <code>SLURMKIT_RUN</code>, <code>SLURMKIT_ATTEMPT</code>, <code>SLURMKIT_RESTART</code>, <code>SLURMKIT_RESUMING</code>, <code>SLURMKIT_RESULTS_DIR</code>, so non-Python commands get them too. <code>slurmkit.job()</code> reads them:</p>
+<ul>
+<li><code>resuming</code> is true when the attempt was submitted with <code>resume</code> (<code>resubmit --resume</code>, or <code>submit(..., resume=True)</code>), or when SLURM restarted the same attempt (<code>SLURM_RESTART_COUNT &gt; 0</code>, after a requeue or preemption).</li>
+<li><code>job.done(**summary)</code> and <code>job.log_metrics(**m)</code> write their files atomically (temporary file, then rename) and record the attempt number in them.</li>
+</ul>
+<h3 id="the-done-file">The <code>done</code> file<a class="headerlink" href="#the-done-file" title="Permanent link">&para;</a></h3>
+<p><code>done</code> names a file in the run's results folder that means "this run succeeded". It is optional.</p>
+<ul>
+<li><strong>Writing it.</strong> The command calls <code>slurmkit.job().done(...)</code>, or writes the file itself.</li>
+<li><strong>Counting it.</strong> Before starting the command, the wrapper notes the file's identity (exists, inode, size, modification time). After the command returns, it compares. If the file is new or changed, it publishes <code>&lt;run&gt;~a&lt;n&gt;~done~r&lt;R&gt;</code>. A file left by an earlier attempt therefore never counts for a later one, and no clocks are compared.</li>
+<li><strong>Success.</strong> With <code>done</code> set, an attempt succeeded when SLURM reports COMPLETED and a <code>done</code> fact exists for it. COMPLETED without one is a failure with status <code>no_result</code> (it is picked up by <code>resubmit --status failed</code>). Without <code>done</code>, COMPLETED alone is success.</li>
+<li>A <code>done</code> file without a slurmkit record (work done by hand, or state lost) is not looked at: <code>submit</code> submits runs it has no record of. A script can skip them (<code>r.status == "new" and not (folder / "final.json").exists()</code>), and <code>--dry-run</code> shows what would run.</li>
+</ul>
+<h2 id="5-state-on-disk">5. State on disk<a class="headerlink" href="#5-state-on-disk" title="Permanent link">&para;</a></h2>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>.slurmkit/
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>  config.toml                          # account, defaults, notification routes (hand-edited)
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>  state/&lt;collection&gt;/                  # immutable facts, not in git
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>  scripts/&lt;collection&gt;/&lt;token&gt;.g&lt;g&gt;.sh # rendered array script (absolute paths only)
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>  logs/&lt;collection&gt;/&lt;run&gt;/a&lt;n&gt;.log     # one log per attempt; restarts append with a header
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>  logs/&lt;collection&gt;/_sbatch/           # SLURM's own --output for each array task (wrapper errors only)
+</span></code></pre></div>
+<p>State and logs live in the project checkout by default. <code>state_dir</code> and <code>log_dir</code> in <code>config.toml</code> move them elsewhere, e.g. to project space. A large sweep writes tens of thousands of small files, and YCRC home folders have file-count quotas, so <code>slurmkit init</code> (flags only, no prompts: <code>--state-dir</code>, <code>--log-dir</code>) and <code>doctor</code> warn when the checkout is under <code>$HOME</code>. The log folder must not contain a space (<code>#SBATCH --output</code> is not parsed like a shell word); <code>submit</code> refuses one.</p>
+<h3 id="fact-files">Fact files<a class="headerlink" href="#fact-files" title="Permanent link">&para;</a></h3>
+<p>Names use <code>~</code> as the separator (it cannot appear in names or ids).</p>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Written by</th>
+<th>Exclusive</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>&lt;run&gt;~a&lt;n&gt;~intent</code></td>
+<td><code>submit</code></td>
+<td>yes: claims attempt <code>n</code></td>
+<td>Body: params, the resources it is submitted with (all fields, so a script can scale them), <code>resume</code>, reason, spec hash, git, definition file, log and results paths, submission token and group</td>
+</tr>
+<tr>
+<td><code>sub~&lt;token&gt;~g&lt;g&gt;~manifest</code></td>
+<td><code>submit</code>, after its claims and before <code>sbatch</code></td>
+<td>yes</td>
+<td>Task index → <code>&lt;run&gt;~a&lt;n&gt;</code>, plus resources, the script path and the definition file (relative to the project root; how a collection name finds its definition, section 9)</td>
+</tr>
+<tr>
+<td><code>sub~&lt;token&gt;~g&lt;g&gt;~bind</code></td>
+<td>the first of: <code>submit</code> after <code>sbatch</code>, the job's wrapper at start, recovery</td>
+<td>yes</td>
+<td>Body: <code>job &lt;array id&gt;</code> or <code>void</code></td>
+</tr>
+<tr>
+<td><code>&lt;run&gt;~a&lt;n&gt;~exit~r&lt;restart&gt;~&lt;status&gt;</code></td>
+<td>the job wrapper, when the command returned</td>
+<td>idempotent</td>
+<td>The command's own exit status (<code>setup</code> if setup failed)</td>
+</tr>
+<tr>
+<td><code>&lt;run&gt;~a&lt;n&gt;~done~r&lt;restart&gt;</code></td>
+<td>the job wrapper, when the <code>done</code> file was created or changed during this restart</td>
+<td>idempotent</td>
+<td>This attempt wrote its success file</td>
+</tr>
+<tr>
+<td><code>&lt;run&gt;~a&lt;n&gt;~obs~r&lt;restart&gt;~&lt;STATE&gt;</code></td>
+<td>a reader that sees a final <code>sacct</code> row with <code>End</code> set and the job gone from <code>squeue</code></td>
+<td>idempotent</td>
+<td>Keeps the final state after <code>sacct</code> forgets it</td>
+</tr>
+<tr>
+<td><code>notify~final~&lt;token&gt;</code></td>
+<td>the submission's finalizer</td>
+<td>yes</td>
+<td>At most one summary per submission</td>
+</tr>
+<tr>
+<td><code>notify~result~&lt;hash&gt;</code></td>
+<td>the sender, after sending</td>
+<td>idempotent</td>
+<td>The outcome per route (<code>sent</code> or the error); facts are write-once, so the outcome cannot go in the claim itself</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Publishing:</strong> write the body to <code>.tmp~&lt;host&gt;~&lt;pid&gt;~&lt;rand&gt;</code>, <code>fsync</code>, <code>link</code> to the final name, unlink the temporary file. <code>link</code> fails with <code>EEXIST</code> if the name exists, exclusively across nodes (section 12, row 1). The job wrapper does the same in pure bash (<code>printf &gt; tmp; sync tmp; ln tmp name; rm tmp</code>), so it works before <code>setup</code> and without Python. A crash leaves at worst an ignored <code>.tmp~*</code> file.</p>
+<p><strong>Claiming</strong> is publishing where the caller needs the outcome: on <code>EEXIST</code> it reads the existing body, which is the winner.</p>
+<h3 id="deriving-state-the-fold">Deriving state (the fold)<a class="headerlink" href="#deriving-state-the-fold" title="Permanent link">&para;</a></h3>
+<p><code>fold(definition, fact names and bodies, scheduler observations) -&gt; per-run state</code> is a pure function. For each run:</p>
+<ol>
+<li><strong>Attempts</strong> are the run's intents. The next attempt number is <code>1 + max(n)</code> over all intents, void or not.</li>
+<li><strong>Binding.</strong> An attempt's group is in its intent. The group's <code>bind</code> gives the array id, and the manifest gives the task index, so the job is <code>&lt;array id&gt;_&lt;task&gt;</code>.</li>
+<li>No manifest, and the intent is older than 10 minutes: the submitter died before <code>sbatch</code>. Recovery claims <code>bind</code> = <code>void</code>.</li>
+<li>A manifest but no <code>bind</code>, older than 10 minutes: recovery looks the group's job name up with <code>squeue --name</code> and then <code>sacct --name -S &lt;manifest time − 1 day&gt;</code>. Found → claim <code>bind</code> = the job. Both commands succeed and neither finds it → claim <code>bind</code> = <code>void</code>. Either command fails → do nothing.</li>
+<li>The attempt is <strong>void</strong> when its group is bound <code>void</code>. It is not counted as latest.</li>
+<li><strong>Latest attempt</strong> = the highest non-void <code>n</code>.</li>
+<li><strong>State</strong> of the latest attempt, first that applies:</li>
+<li><code>squeue</code> lists it: pending or running (with the restart count).</li>
+<li><code>sacct</code> has a final row with <code>End</code> set: that state. A reader publishes it as an <code>obs</code> fact.</li>
+<li>An <code>obs</code> fact for the highest restart: that state.</li>
+<li>An <code>exit</code> fact for the highest restart: <em>finishing</em> (the command returned; SLURM has not recorded the end yet). If the scheduler answered, has no record of the job (accounting forgot it before any refresh saw its end) and the exit report is older than the recovery delay, the state is inferred from the report: status 0 → COMPLETED, otherwise FAILED, marked as inferred. A report that says the wrapper was signalled (time limit, cancel, requeue) gives <em>unknown</em> instead, because the command's status then says nothing about the job's outcome.</li>
+<li>Bound, but no record anywhere: <em>unknown</em>.</li>
+</ol>
+<p><code>sacct</code> prints the never-started tasks of an array (cancelled while still pending) as one row, e.g. <code>123_[4-9%10]</code>. The backend expands such a row to one record per task, and it asks <code>sacct</code> for each array as well as its tasks, because a query for <code>123_4</code> alone may not return that row. Without the expansion, those runs stay <em>unknown</em>.
+   6. Not yet bound and younger than 10 minutes: <em>submitting</em>.
+5. <strong>Status</strong> of a final state: <code>COMPLETED</code> with a <code>done</code> fact for this attempt (any restart) → <code>ok</code>. <code>COMPLETED</code> without it, when <code>done</code> is configured → <code>no_result</code>. <code>FAILED</code> → <code>error</code> (<code>setup</code> if the exit fact says setup failed). <code>TIMEOUT</code>, <code>OUT_OF_MEMORY</code>, <code>PREEMPTED</code>, <code>NODE_FAIL</code>, <code>CANCELLED*</code> → <code>timeout</code>, <code>oom</code>, <code>preempted</code>, <code>node_fail</code>, <code>cancelled</code>. The job row of <code>sacct</code> decides; step rows are ignored (a time limit shows as CANCELLED on the batch step, section 12). One exception: a <code>no_result</code> or <code>error</code> attempt whose exit fact records USR1 (<code>signal_before_end</code>: the command checkpointed and stopped) and that wrote no <code>done</code> fact → <code>timeout</code>, so <code>resubmit --status timeout --resume</code> picks it up (run 4, case <code>u</code>, folded as <code>no_result</code> before this rule). The exit fact's body is read only in that case, so folding finished runs does not read every exit fact.
+6. <strong>Requeues</strong> keep the job id and raise the restart count. Facts carry <code>r&lt;restart&gt;</code>. A final observation for restart <code>r</code> never hides a later restart that <code>squeue</code> or <code>sacct</code> reports.</p>
+<p>If two readers published different <code>obs</code> states for one restart (it should not happen, since both require <code>End</code> set), the fold uses the <code>sacct</code> row when available and otherwise the lexicographically first, and <code>doctor</code> reports the conflict.</p>
+<p><strong>Which jobs <code>sacct</code> is asked about.</strong> Every latest attempt's job is looked up in the queue (<code>squeue</code>). Accounting (<code>sacct</code>) is asked only when a newer state is possible: there is no <code>obs</code> fact yet, the last <code>obs</code> state is PREEMPTED or NODE_FAIL (SLURM may requeue), or an <code>exit</code> or <code>done</code> fact comes from a later restart than the last <code>obs</code>. Without that rule, a stored PREEMPTED would hide the COMPLETED of a requeued rerun that finished between two refreshes.</p>
+<p>Ordering uses attempt and restart numbers only. Times are for display, the 10-minute recovery delay, and the age of an exit report.</p>
+<h3 id="why-this-is-safe">Why this is safe<a class="headerlink" href="#why-this-is-safe" title="Permanent link">&para;</a></h3>
+<ul>
+<li>No file is modified or deleted, so there is nothing to race.</li>
+<li>Two submitters cannot both create attempt <code>n</code> of a run: one <code>link</code> wins; the loser drops that run and re-plans.</li>
+<li>An array is bound to exactly one outcome. If recovery voids a group whose <code>sbatch</code> was only slow, the submitter's own <code>bind</code> fails; it reads <code>void</code> and runs <code>scancel</code> on its job. If that <code>scancel</code> also fails, the job <strong>fences itself</strong>: the wrapper claims <code>bind</code> with its own array id at start, and when the existing bind is <code>void</code> or another job, it exits without running the command.</li>
+<li>Every fact a crashed process published is complete, because the body is written before the link.</li>
+<li>Readers that see a fact late only show older state. They never decide anything from a listing; every decision is a claim.</li>
+</ul>
+<h3 id="scale">Scale<a class="headerlink" href="#scale" title="Permanent link">&para;</a></h3>
+<p>About 2–4 facts per attempt plus 2 per array. A 10,000-run sweep is about 25,000 small files in one folder; listing 50,000 entries takes 14 ms on a compute node and 0.26 s on a login node with a cold cache (section 12, row 11). A fold reads intent bodies to compare spec hashes: about 1 ms each.</p>
+<h2 id="6-submitting">6. Submitting<a class="headerlink" href="#6-submitting" title="Permanent link">&para;</a></h2>
+<p><code>submit</code> is <strong>incremental and idempotent</strong>. It may stop at any point (Ctrl-C, a submission limit, a crash) and running it again continues where it stopped.</p>
+<ol>
+<li><strong>Plan:</strong> import the definition, fold state, choose runs: for <code>submit</code>, runs never submitted (or whose every attempt was void); for <code>resubmit</code>, the runs matching every selector given (<code>--runs</code>, <code>--status</code>, <code>--changed</code>); for <code>LoadedCollection.submit</code>, the runs the script passes. Active runs are skipped. Each chosen run gets the resources it will be submitted with: the project's defaults, the collection's and the run's resources, then <code>--set</code> (absolute values) or whatever the script gives (e.g. <code>r.resources.scaled(mem=1.5)</code>, from what the last attempt ran with).</li>
+<li><strong>Group</strong> the chosen runs by identical resources. Split groups larger than the cluster's <code>max_array_tasks</code>.</li>
+<li>For each group, one at a time, with one random <code>token</code> per <code>submit</code> call:</li>
+<li><strong>Claim</strong> <code>&lt;run&gt;~a&lt;n&gt;~intent</code> for each run. Runs whose claim fails are dropped.</li>
+<li><strong>Publish the manifest</strong> of the runs that remain.</li>
+<li><strong>Render</strong> the array script and its task file: absolute paths only, because SLURM runs a spooled copy. Per-task details (run, attempt, command, folders) go in the task file, which the script sources, because clusters cap the batch script's size (Misha: <code>max_script_size=50000</code> bytes).</li>
+<li><code>mkdir -p</code> the log folders, then <code>sbatch --array=0-K%max_parallel --job-name=&lt;collection&gt;.&lt;token&gt;.g&lt;g&gt; --output=&lt;logs&gt;/_sbatch/%A_%a.out</code>.</li>
+<li><strong>Claim <code>bind</code></strong> = the array id. If the claim loses to <code>void</code>, run <code>scancel</code> on the array and report it. If it loses to the same id (the wrapper got there first), nothing to do.</li>
+<li>If <code>sbatch</code> refuses the job (a submission limit, an unknown partition), nothing was submitted, so <code>submit</code> voids the group at once; on a submission limit it stops and prints "N runs left; run <code>slurmkit submit</code> again later". If <code>sbatch</code> fails without a definite answer, the job may exist: the group stays unbound and recovery decides by looking it up. That covers the command not answering in time and the controller errors that can follow the job's creation ("Socket timed out on send/recv operation", "Zero Bytes were transmitted or received", "Unable to contact slurm controller"). Only the throttle and <code>Max*SubmitJob*</code> messages count as submission limits. The generic "Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)" is a refusal, and its message names both possible reasons.</li>
+<li><strong>Finalizer:</strong> if a notification route is set, submit one tiny job, <code>--dependency=afterany:&lt;this call's array ids&gt;</code>, named <code>&lt;collection&gt;.final</code>, that sends this submission's summary (section 7).</li>
+</ol>
+<h3 id="the-job-wrapper">The job wrapper<a class="headerlink" href="#the-job-wrapper" title="Permanent link">&para;</a></h3>
+<p>The rendered array script <strong>is</strong> the wrapper: SLURM signals only the batch script's own process, not its children (section 12, rows 10 and 13), so the wrapper must be that process. It reads its line of the manifest by <code>SLURM_ARRAY_TASK_ID</code>, then:</p>
+<ol>
+<li>Claims <code>bind</code> with its own array id. If the bind is <code>void</code> or another job, it prints why and exits 0 without running anything.</li>
+<li>Appends to <code>logs/&lt;collection&gt;/&lt;run&gt;/a&lt;n&gt;.log</code> (<code>mkdir -p</code> first), starting with a header line: run, attempt, restart, node, start time. If the collection sets <code>done</code>, it notes the <code>done</code> file's identity.</li>
+<li>Installs its TERM, USR1 and INT traps, then runs <code>setup</code>. On failure, it publishes <code>exit~r&lt;R&gt;~setup</code> and exits 1. A signal that arrives before the command has started is kept, not forwarded:</li>
+<li>TERM or INT means the job is ending. The wrapper does not start the command; it publishes <code>exit~r&lt;R&gt;~143</code> (or 130) with the signal and exits with that status.</li>
+<li>USR1 (<code>signal_before_end</code> on a job shorter than the warning time, or during a long setup) is not sent on: the command starts with <code>SLURMKIT_STOP_REQUESTED=USR1</code> in its environment, and <code>slurmkit.job().stop_requested</code> is set from the start. A signal sent as the command starts can arrive before the program exists or has its handler, and is then lost or kills it (run 6).</li>
+</ol>
+<p>Before this, an early USR1 killed the batch shell with no exit fact (default action). Bash runs a trap only between commands, so a signal that arrives during a setup line is acted on when that line ends: a setup line still running <code>KillWait</code> (30 s) after a TERM is killed with no exit fact. Setup lines should be short (<code>module load</code>, <code>conda activate</code>).
+4. Runs the command in the background in its own process group (<code>set -m</code>) and waits for it. While the command runs:
+   - <strong>TERM</strong> (time limit, <code>scancel</code>, requeue, preemption) reaches only the wrapper. It forwards TERM once to the command's process group and keeps waiting, so the command can finish a checkpoint within <code>KillWait</code> (30 s on Misha). Without forwarding, the command gets no signal at all and is killed with SIGKILL.
+   - <strong>USR1</strong>: if the collection sets <code>signal_before_end="10m"</code>, the script requests <code>--signal=B:USR1@600</code> and the wrapper forwards USR1 the same way. This is the hook for checkpoints that take longer than <code>KillWait</code>.
+   - The command runs in a subshell. That subshell traps TERM, USR1 and INT with <code>exit $?</code>: bash runs a trap only after the foreground command returns, so the forwarded signal does not kill the subshell before the command finishes its checkpoint, and the subshell then exits with the command's status instead of starting the rest of a multi-command line (<code>a; b</code>). A trapped signal, unlike an ignored one, resets to its default in the programs the subshell starts. Found by the end-to-end tests: without the trap, the wrapper exited with 143 while the command was still checkpointing.
+   - Each task's command is stored in the task file as a quoted string and run with <code>eval</code>, so a syntax error in one run's command (an unbalanced quote from a format-string param) fails that task alone, not every task that sources the file. An empty command is a definition error.
+   - INT is forwarded too, so Ctrl-C reaches the command in <code>slurmkit run</code>.
+   - The wrapper loops on <code>wait</code> until the command is gone, then takes its real exit status.
+   - A command that runs <code>srun</code> receives TERM twice on a time limit: once from SLURM through its step and once forwarded. Signal handlers must be idempotent. <code>slurmkit.job()</code> provides one (<code>job.stop_requested</code>, a flag set by TERM or USR1).
+5. Publishes <code>exit~r&lt;R&gt;~&lt;status&gt;</code> with the time and, if the wrapper received TERM or USR1, the signal in its body, and <code>done~r&lt;R&gt;</code> if the <code>done</code> file was created or changed. A failed publish is printed but does not change the status. The wrapper sends no notifications.
+6. Exits with the command's status, so <code>sacct</code> shows FAILED with the right code. After a time limit or cancel, the job row still reads TIMEOUT or CANCELLED even when the command exited 0.</p>
+<p>The wrapper never uses <code>$?</code> in an EXIT trap: on Misha it is 0 after <code>scancel</code>, a time limit or a requeue (section 12, row 6).</p>
+<h2 id="7-notifications">7. Notifications<a class="headerlink" href="#7-notifications" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>One event: a submission's summary.</strong> Each <code>submit</code>/<code>resubmit</code> call (or <code>LoadedCollection.submit</code>) adds one finalizer job when a notification route is set (<code>[submit] finalizer = false</code> turns it off). It depends <code>afterany</code> on that call's arrays, asks for 1 CPU, 1 GB and 15 minutes, with the collection's account and QOS and the partition from <code>[submit.finalizer]</code>, else the project's <code>[defaults]</code> (a collection's GPU partition may refuse CPU-only jobs), and runs <code>&lt;python&gt; -m slurmkit notify final &lt;definition&gt;:&lt;name&gt; --token &lt;token&gt;</code>.</li>
+<li>It folds the collection until none of its submission's runs is active, asking again every 30 s for at most 10 minutes (accounting can lag the end of a job; a requeued task keeps the dependency waiting, section 12, row 14). Then it claims <code>notify~final~&lt;token&gt;</code> and the winner sends the summary: counts by status, up to 15 failed runs, the <code>resubmit --status …</code> command, how many runs of other submissions are still active, and a note when SLURM did not answer. The outcome is published as <code>notify~result~&lt;hash&gt;</code>.</li>
+<li>Without SLURM commands (e.g. a test run), it sends nothing and says so.</li>
+<li><code>slurmkit notify final NAME</code> sends a summary of the whole collection by hand, unclaimed.</li>
+<li><strong>Nothing else is built in.</strong> A message per failure, a digest, or "tell me when 90 % are done" is a script over <code>slurmkit.load(...)</code> (run by cron, or by an agent that polls <code>status --json</code>) or a <code>command</code> route. Draft 3 had a per-failure <code>job_failed</code> event sent by the wrapper (capped at five per submission), a login-node sending mode, and finalizers that re-submitted themselves; they were removed in draft 4 (decision 12).</li>
+<li><strong>Routes</strong> are <code>[[notify.routes]]</code> tables in the user's <code>~/.config/slurmkit/config.toml</code> (personal, never in git, visible from compute nodes) and in the project's <code>.slurmkit/config.toml</code>; project routes add to the user's. Types: <code>slack</code> and <code>discord</code> (webhook URL), <code>webhook</code> (JSON POST of the event), and <code>command</code>: a shell command that receives the message on stdin and the details in <code>SLURMKIT_EVENT</code>, <code>SLURMKIT_SUBJECT</code>, <code>SLURMKIT_COLLECTION</code>, <code>SLURMKIT_TOKEN</code> and <code>SLURMKIT_EVENT_JSON</code>. Email (<code>mail -s "$SLURMKIT_SUBJECT" …</code>), ntfy, Pushover or a custom summarizer go through <code>command</code>. A URL is given as <code>url</code> or, to keep it out of files, <code>url_env</code> (an environment variable, which <code>sbatch</code> passes to jobs). URLs are secrets. A <code>url</code> must start with <code>https://</code> (checked when the config is read), and a <code>url_env</code> value is checked when sending. Listings and errors show only the host, and a <code>command</code> route only its program name: error text is scrubbed of the URL and its path before it is printed or recorded in a result fact. HTTP sends retry 429 and 5xx twice (honouring <code>Retry-After</code>) and connection failures twice, but not a request that timed out, which may have arrived; Discord messages are cut to 2,000 characters; one failing route does not stop the others.</li>
+<li><strong>No network on compute nodes.</strong> Misha's compute nodes reach Slack, Discord and PyPI over HTTPS (section 12, row 12). On a cluster that blocks outbound HTTPS, use a <code>command</code> route that writes to a file or the cluster's mail, or set <code>[submit] finalizer = false</code> and poll.</li>
+<li>Guarantee: at most one summary per submission, because the send is a claim first. <code>status</code> shows recent outcomes and counts failed sends; <code>slurmkit notify routes</code> lists the routes and <code>slurmkit notify test</code> sends a test message to each.</li>
+</ul>
+<h2 id="8-several-clusters">8. Several clusters<a class="headerlink" href="#8-several-clusters" title="Permanent link">&para;</a></h2>
+<p>Each cluster's checkout has its own <code>.slurmkit/state/</code> (not in git). To compare across clusters, commit <code>slurmkit results NAME -o results/&lt;collection&gt;-&lt;cluster&gt;.csv</code>. Merging state across clusters is out of scope for 1.0.</p>
+<h2 id="9-command-line-and-python-api">9. Command line and Python API<a class="headerlink" href="#9-command-line-and-python-api" title="Permanent link">&para;</a></h2>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>slurmkit init [--account A ...]    create .slurmkit/config.toml (flags only; no prompts)
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>slurmkit new PATH                  write a starter collection.py
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>slurmkit submit PATH [--runs ...] [--dry-run]
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>                                   submit runs never submitted, as arrays, plus a finalizer; safe to rerun
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>slurmkit run PATH RUN              run one run locally, in the foreground, with the same wrapper (debugging;
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>                                   records nothing, results go to a scratch folder unless --real-results)
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>slurmkit status [NAME|PATH]        one line per collection, or a summary of one
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>slurmkit show NAME [--status ...]  per-run table: status, attempt, job, runtime, exit, metrics
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>slurmkit logs NAME RUN [--tail N]  the run's latest attempt log
+</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>slurmkit resubmit NAME [--runs ...] [--status ...] [--changed] [--set KEY=VALUE ...] [--resume] [--dry-run]
+</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>slurmkit cancel NAME [--runs ...]
+</span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>slurmkit results NAME [-o runs.csv]   params + status + metrics, CSV or JSON
+</span><span id="__span-2-13"><a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>slurmkit notify routes|test|final
+</span><span id="__span-2-14"><a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>slurmkit doctor                    check this cluster's assumptions (section 11)
+</span></code></pre></div>
+<p>Every command accepts <code>--json</code>. Errors are one line; usage errors exit 2. Nothing is resubmitted automatically.</p>
+<ul>
+<li><strong>NAME or PATH.</strong> Commands that take a collection accept its definition file (<code>PATH</code>, or <code>PATH:NAME</code> when the file defines several) or its name. A name is found through the definition file recorded in the collection's latest manifest (relative to the project root). If the file moved, passing its path once works, and the next submission records the new path. <code>status</code> with no argument lists every collection with state.</li>
+<li><strong>One name, one file.</strong> A path whose collection name is already recorded for another file is refused (by every command that takes a path, and by <code>submit</code>) while that other file still exists and still defines the name: both would share one state folder. Once the old file is gone or no longer defines the name, it counts as a move.</li>
+<li><strong><code>resubmit</code></strong> submits a new attempt of the runs that match every selector given: <code>--runs a,b</code>, <code>--status timeout,oom</code> (any status, or <code>failed</code> for every final status but <code>ok</code>), <code>--changed</code>. At least one is required. <code>--set mem=64G time=08:00:00</code> gives absolute resources for the new attempts (over the definition's); <code>mem=x2</code> is refused with a pointer to the Python API, which scales from what each run's last attempt had. <code>--resume</code> marks the attempts as resuming.</li>
+<li><code>cancel</code> asks for confirmation (<code>--yes</code> without a terminal). Runs whose group is still unbound are cancelled by voiding the group, only if every run in it is selected; if the group was bound meanwhile, its tasks are cancelled by job id. Finalizers are left to send the summary. Runs removed from the definition while they still run are cancelled too. When SLURM cannot be asked, <code>cancel</code> cancels nothing and says so.</li>
+<li><code>submit --dry-run</code> and <code>resubmit --dry-run</code> show the arrays and record nothing (no observations, no recovery). They replace draft 3's <code>plan</code> command.</li>
+<li><code>show</code> takes <code>--status ok,failed,active,timeout,…</code>, <code>--runs</code> (unknown ids are an error), <code>--params</code> (a column per param) and <code>--metrics N</code>; <code>logs</code> prints the latest attempt's log followed by the scheduler's own messages for the task (time limit, OOM), or <code>--path</code>.</li>
+<li><code>results</code> writes CSV or JSON (by <code>--format</code> or the output file's extension): collection, run, status, slurm_state, exit code, attempt, restart, job, times, runtime, changed, results folder, log, then <code>param.*</code> and <code>metric.*</code> (from the <code>metrics</code> file in the run's results folder, only if the latest attempt wrote it: files written by <code>slurmkit.job()</code> record their attempt, and an earlier attempt's metrics are not shown; run 6).</li>
+<li><code>submit</code> warns when the definition file is named like a standard-library module (<code>collections.py</code>, <code>json.py</code>), which breaks <code>python</code> started in its folder (section 12, run 4).</li>
+</ul>
+<h3 id="scripting-slurmkitload">Scripting: <code>slurmkit.load</code><a class="headerlink" href="#scripting-slurmkitload" title="Permanent link">&para;</a></h3>
+<p>Anything beyond the selectors above is a short script. <code>slurmkit.load(NAME_OR_PATH)</code> returns the definition and the folded state:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">slurmkit</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">c</span> <span class="o">=</span> <span class="n">slurmkit</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="s2">"lr-sweep-v1"</span><span class="p">)</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">c</span><span class="o">.</span><span class="n">runs</span>            <span class="c1"># run views in definition order: id, params, status, slurm_state, exit_code, signal,</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>                  <span class="c1"># attempt, restart, job_id, changed, resources (as last submitted), log, log_tail(),</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>                  <span class="c1"># results_dir, metrics, runtime</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="n">c</span><span class="o">.</span><span class="n">frame</span><span class="p">()</span>         <span class="c1"># the results rows as a pandas DataFrame indexed by run</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="c1"># Out of memory: 1.5x what the last attempt had (8G -&gt; 12G -&gt; 18G on repeated failures).</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="n">c</span><span class="o">.</span><span class="n">submit</span><span class="p">([</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">c</span><span class="o">.</span><span class="n">runs</span> <span class="k">if</span> <span class="n">r</span><span class="o">.</span><span class="n">status</span> <span class="o">==</span> <span class="s2">"oom"</span><span class="p">],</span> <span class="n">resources</span><span class="o">=</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">r</span><span class="o">.</span><span class="n">resources</span><span class="o">.</span><span class="n">scaled</span><span class="p">(</span><span class="n">mem</span><span class="o">=</span><span class="mf">1.5</span><span class="p">))</span>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="c1"># Timeouts: resume from the checkpoint with twice the time, at most 4 attempts.</span>
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="n">c</span><span class="o">.</span><span class="n">submit</span><span class="p">([</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">c</span><span class="o">.</span><span class="n">runs</span> <span class="k">if</span> <span class="n">r</span><span class="o">.</span><span class="n">status</span> <span class="o">==</span> <span class="s2">"timeout"</span> <span class="ow">and</span> <span class="n">r</span><span class="o">.</span><span class="n">attempt</span> <span class="o">&lt;</span> <span class="mi">4</span><span class="p">],</span>
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>         <span class="n">resources</span><span class="o">=</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">r</span><span class="o">.</span><span class="n">resources</span><span class="o">.</span><span class="n">scaled</span><span class="p">(</span><span class="n">time</span><span class="o">=</span><span class="mi">2</span><span class="p">),</span> <span class="n">resume</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a><span class="c1"># Decide from the log: a CUDA out-of-memory error is an `error` to SLURM.</span>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="n">cuda</span> <span class="o">=</span> <span class="p">[</span><span class="n">r</span> <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="n">c</span><span class="o">.</span><span class="n">runs</span> <span class="k">if</span> <span class="n">r</span><span class="o">.</span><span class="n">status</span> <span class="o">==</span> <span class="s2">"error"</span> <span class="ow">and</span> <span class="s2">"CUDA out of memory"</span> <span class="ow">in</span> <span class="n">r</span><span class="o">.</span><span class="n">log_tail</span><span class="p">(</span><span class="mi">200</span><span class="p">)]</span>
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="n">c</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">cuda</span><span class="p">,</span> <span class="n">resources</span><span class="o">=</span><span class="p">{</span><span class="s2">"gpus"</span><span class="p">:</span> <span class="s2">"h100:1"</span><span class="p">,</span> <span class="s2">"partition"</span><span class="p">:</span> <span class="s2">"gpu_h100"</span><span class="p">})</span>
+</span></code></pre></div>
+<ul>
+<li><code>submit(runs, resources=None, resume=False, dry_run=False)</code> submits a new attempt of each run (run views or ids) in as few arrays as possible, with one finalizer. <code>resources</code>: <code>None</code> uses the definition's; a <code>Resources</code> is used as given; a dict sets fields over the definition's; a function of the run returns one of these. Active runs are skipped. It returns a report (<code>str(report)</code> describes it) and refreshes <code>c</code>.</li>
+<li><code>Resources.scaled(mem=, time=)</code> multiplies (rounding memory up to whole MB and time up to whole seconds); <code>Resources.replace(**fields)</code> sets fields.</li>
+<li>Params are changed in the definition, not per attempt: edit the file, then <code>resubmit --changed</code> (decision 13). The definition stays the single source of a run's params, so results and the <code>changed</code> check stay consistent.</li>
+</ul>
+<h2 id="10-package-layout-full-rewrite">10. Package layout (full rewrite)<a class="headerlink" href="#10-package-layout-full-rewrite" title="Permanent link">&para;</a></h2>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>slurmkit/
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>  define.py      Collection, Run, Resources, grid, command rendering, spec hashing
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>  load.py        import a collection file
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>  project.py     the project root, .slurmkit/config.toml, where state and logs live
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>  facts.py       fact names: build and parse
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>  store.py       publish, claim, names, read
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>  fold.py        pure function: definition + facts + observations -&gt; run states
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>  tracker.py     refresh: query the scheduler, fold, recover, keep final states
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>  protocol.py    claim, manifest, bind, void, recovery
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>  backend/       slurm.py (sbatch/squeue/sacct/scancel), local.py (processes), fake.py (tests)
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>  render.py      the array script (the job wrapper) and its task file
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>  submit.py      plan (new runs, chosen runs, selectors), group, submit, finalizer
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>  finalizer.py   the job that sends a submission's summary
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>  notify.py      routes, the summary, claims, sending
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>  results.py     slurmkit.load(): run views, submit(), rows, CSV/JSON, DataFrame
+</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>  workspace.py   NAME or PATH -&gt; collection
+</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>  runner.py      slurmkit run
+</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>  job.py         runtime helper used inside jobs
+</span><span id="__span-4-19"><a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a>  doctor.py      cluster checks
+</span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a>  ui.py          plain text, ANSI colour, tables
+</span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a>  cli.py         thin command layer: argparse, --json
+</span></code></pre></div>
+<p><strong>Dependencies:</strong> none required. Python ≥ 3.10; <code>tomli</code> only on 3.10 (<code>tomllib</code> is in the standard library from 3.11); HTTP through <code>urllib</code>. <code>pandas</code> is optional, for <code>.frame()</code>. The job helper and the finalizer run inside each experiment's own environment, so installing slurmkit must never conflict with a project's packages.</p>
+<p>Tests:</p>
+<ul>
+<li><code>fold</code> is tested with generated interleavings of claims, crashes and scheduler observations, without a filesystem or scheduler.</li>
+<li><code>store</code> is tested with real processes racing on one folder.</li>
+<li>The wrapper is tested with real signals.</li>
+<li>End-to-end tests use the fake SLURM.</li>
+</ul>
+<h2 id="11-assumptions-to-verify-per-cluster-slurmkit-doctor">11. Assumptions to verify per cluster (<code>slurmkit doctor</code>)<a class="headerlink" href="#11-assumptions-to-verify-per-cluster-slurmkit-doctor" title="Permanent link">&para;</a></h2>
+<ol>
+<li><code>link</code> is exclusive across login and compute nodes.</li>
+<li>New files appear in other nodes' listings within seconds.</li>
+<li>Node clocks agree within a minute.</li>
+<li><code>--dependency=afterany</code> fires after arrays end, including cancelled and requeued jobs.</li>
+<li>Requeued jobs keep their id and set <code>SLURM_RESTART_COUNT</code>.</li>
+<li>On a time limit, <code>scancel</code> or requeue, the wrapper (the batch script) receives TERM, forwards it, and records the command's real status.</li>
+<li>Job names are searchable with <code>sacct --name</code>.</li>
+<li>Compute nodes can reach the notification endpoints (the finalizer sends from one).</li>
+<li>Listing a folder of 50,000 entries takes under a second.</li>
+<li>The submission-rate limit and how an array counts toward it (read from <code>SchedulerParameters</code>; the error text is recognised by <code>submit</code>).</li>
+</ol>
+<p><code>doctor</code> runs the login-node checks directly and submits one small two-node job for the rest (a few minutes on an idle partition).</p>
+<h2 id="12-results-on-misha">12. Results on Misha<a class="headerlink" href="#12-results-on-misha" title="Permanent link">&para;</a></h2>
+<p>Three probe runs on 2026-11-19 (Slurm 24.11.7, GPFS project space, partition <code>day</code>, CPU-only jobs, 30 submissions in all). Scripts: <code>skprobe.py</code>, <code>trapbody.sh</code>, <code>submit_all.sh</code>, <code>submit_slot.sh</code> (run 1); <code>wrapper.sh</code>, <code>child.py</code>, <code>bigdir.py</code>, <code>submit_probe2.sh</code> (run 2); <code>wrap3.sh</code>, <code>submit_probe3.sh</code> (run 3). Each claim below was checked against <code>sacct</code> and the files the jobs wrote.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Assumption</th>
+<th>Result</th>
+<th>Consequence for the design</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>link</code> and <code>O_EXCL</code> are exclusive across nodes</td>
+<td>Slotted race: 9 contenders (4 on each of two compute nodes, 1 on the login node) tried the same name at the same instant, 15 ms apart, about 1,385 names per method. Wins were split across all three nodes (<code>link</code>: 66 / 1,014 / 304; <code>O_EXCL</code>: 255 / 595 / 535). <strong>0 double wins, 0 files whose content disagreed with the winner</strong>, for both methods. (A first, unslotted race let one node run ahead, so it did not test cross-node contention.)</td>
+<td>Claims by <code>link</code> are safe on Misha. Keep <code>link</code> (it also guarantees the body is complete before the name appears)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>New files are visible on other nodes quickly</td>
+<td>Round trip between two compute nodes through <code>listdir</code> polling: p50 12 ms, p95 15 ms, max 21 ms, 0 misses in 200 rounds</td>
+<td>No caching delay to design around; a fold sees facts within milliseconds</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Clocks agree</td>
+<td>File mtime minus node clock: under 2 ms on both nodes</td>
+<td>Clocks are fine for display and the 10-minute recovery delay; still not used for ordering</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>afterany</code></td>
+<td>Fired 3 s after the last array task ended; the finalizer's own <code>sacct</code> showed all 3 tasks final (COMPLETED, FAILED 3, COMPLETED). Also fired when the dependency was cancelled while running, and when it was cancelled while still pending (never started)</td>
+<td>The finalizer design works, including after <code>slurmkit cancel</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>Requeue</td>
+<td><code>scontrol requeue</code>: <code>sacct -D</code> shows a REQUEUED row (Restarts 0), then the rerun under the <strong>same job id</strong> (Restarts 1), started 2.5 min later. <code>SLURM_RESTART_COUNT</code> is unset on the first run and 1 on the rerun. Without <code>--open-mode=append</code> the rerun truncated the log</td>
+<td>Facts per restart (<code>r0</code>, <code>r1</code>, …); restart = <code>SLURM_RESTART_COUNT</code> or 0; append-mode logs</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Which kills run the job's EXIT trap</td>
+<td>The EXIT trap ran after <code>scancel</code>, a time limit and a requeue, but <code>$?</code> in it was <strong>0</strong> each time. Only an explicit TERM trap saw the signal (143). After an OOM kill, the batch script continued (the child got 137)</td>
+<td>The wrapper records the command's own status; never <code>$?</code> from an EXIT trap</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Job name and comment in accounting</td>
+<td><code>sacct --name=&lt;collection&gt;.&lt;token&gt;</code> finds the job. <code>--comment</code> is not stored (<code>AccountingStoreFlags=job_env,job_script</code>)</td>
+<td>Token in the job name; recovery by <code>sacct --name</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>Missing <code>--output</code> folder</td>
+<td>The job ran and finished COMPLETED; its output was silently lost</td>
+<td>Create log folders before every <code>sbatch</code></td>
+</tr>
+<tr>
+<td>9</td>
+<td>Cost</td>
+<td>Publish (write, fsync, link, unlink): p50 1.3 ms, p95 1.6 ms, max 230 ms. Listing 2,000 files: 0.6 ms. Reading 500 small files: 9 ms</td>
+<td>10,000 facts cost about 15 s to write in total (spread over many jobs) and milliseconds to list</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Who receives TERM / USR1 (run 2, wrapper started from <code>--wrap</code>)</td>
+<td>On a time limit, <code>scancel</code> and requeue, only the batch shell got the signal; it died, and the wrapper and its Python child were then SIGKILLed with no trap run and no fact written. <code>--signal=B:USR1@90</code> likewise killed the batch shell (job FAILED, signal 10). A command started with <code>srun</code> did get TERM on the time limit and finished its 5 s checkpoint (step COMPLETED)</td>
+<td>The wrapper must be the batch script itself, trap TERM and USR1, and forward them (row 13)</td>
+</tr>
+<tr>
+<td>11</td>
+<td>Large folder</td>
+<td>50,000 publishes from one job: 71 s (1.4 ms each). Listing 50,000 entries: 14 ms on the compute node, 0.26 s on the login node (cold), 18 ms (warm)</td>
+<td>One flat state folder per collection is fine at 10,000-run scale</td>
+</tr>
+<tr>
+<td>12</td>
+<td>Network from compute nodes</td>
+<td>HTTPS to Slack (302), Discord (200) and PyPI (200) works</td>
+<td>Notifications can be sent from jobs</td>
+</tr>
+<tr>
+<td>13</td>
+<td>Wrapper as the batch script</td>
+<td>Run 3: the wrapper as the batch script, with and without forwarding to the command's process group. Without forwarding (same or own process group), the wrapper's TERM trap ran but the Python child never got a signal and was SIGKILLed 29 s later (batch step CANCELLED, signal 9). With forwarding, the child got one TERM (two under <code>srun</code>), finished its checkpoint, and the wrapper published the real exit status, for a time limit, <code>scancel</code> and requeue (the r0 exit fact was recorded before the rerun). With <code>--signal=B:USR1@90</code>, the forwarded USR1 led to a checkpoint and exit 3, and <code>sacct</code> showed FAILED 3:0</td>
+<td>Wrapper = batch script; trap TERM and USR1; forward once to the command's process group; idempotent handlers</td>
+</tr>
+<tr>
+<td>14</td>
+<td><code>afterany</code> on a requeued job</td>
+<td>The dependent job waited for the rerun to finish (it started 1 s after the rerun's end), not for the requeue</td>
+<td>The finalizer sees the requeued attempt's final state</td>
+</tr>
+</tbody>
+</table>
+<p>Also seen (run 2): an array task's exit status reached <code>sacct</code> (FAILED 2:0) through the wrapper; <code>--open-mode=append</code> kept both runs' output of a requeued job; a background command of a non-interactive bash has SIGINT ignored (under <code>srun</code> it does not).</p>
+<p>Also seen: <code>sacct</code> reports a time-limit kill as TIMEOUT on the job row and CANCELLED (signal 15) on the batch step, an OOM kill as OUT_OF_MEMORY (exit 0:125), and a user cancel as <code>CANCELLED by &lt;uid&gt;</code>. The job row is authoritative. Array tasks get their own <code>SLURM_JOB_ID</code>; facts use <code>&lt;array id&gt;_&lt;task&gt;</code>, which <code>sacct</code> accepts. Limits: <code>jobs_per_user_per_hour=200</code>, <code>max_array_tasks=10000</code>, <code>MaxArraySize=100001</code>, <code>KillWait=30s</code>. The hourly limit is enforced by YCRC's <code>ycrc_throttle</code> submit plugin with the <code>jobs_per_user_per_hour</code> parameter of upstream Slurm's <code>job_submit/throttle</code>. The upstream plugin counts once per submission (an array counts once), drains 20 every 6 minutes, and rejects with "Reached jobs per hour limit" (<a href="https://raw.githubusercontent.com/SchedMD/slurm/master/src/plugins/job_submit/throttle/job_submit_throttle.c">source</a>). YCRC's source is not public, so this is likely but not verified for Misha.</p>
+<h3 id="run-4-the-10-implementation-2026-11-20">Run 4: the 1.0 implementation (2026-11-20)<a class="headerlink" href="#run-4-the-10-implementation-2026-11-20" title="Permanent link">&para;</a></h3>
+<p>Run 4 tested the implementation itself, not a prototype. It covered three collections and 13 runs, and used 8 submissions. Four came from <code>submit()</code> with <code>SlurmBackend</code>, three were hand-built fencing cases, and one was a resubmit. Every job used the rendered wrapper and task file. The scripts were about 5.5 KB; task files ranged from 0.5 to 1.9 KB. Runs 1–3 used separate scripts; run 4 used the package's <code>submit()</code>, <code>refresh()</code> and <code>plan_resubmit()</code>, driven by <code>check.py</code>. Each row was checked against <code>sacct</code>, the fact files, the per-attempt logs and the results folders.</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Outcome</th>
+<th>Folded as</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ok</code>: writes the done file</td>
+<td>COMPLETED 0:0; done fact <code>r0</code></td>
+<td>final, ok</td>
+</tr>
+<tr>
+<td><code>fail</code>: exit 3</td>
+<td>FAILED 3:0; exit fact 3</td>
+<td>final, error, exit 3</td>
+</tr>
+<tr>
+<td><code>nodone</code>: exit 0, no done file</td>
+<td>COMPLETED 0:0; no done fact</td>
+<td>final, no_result</td>
+</tr>
+<tr>
+<td><code>setup_fail</code>: setup line 2 fails</td>
+<td>Log: "setup line 2 failed"; exit fact <code>setup</code>; FAILED 1:0</td>
+<td>final, setup</td>
+</tr>
+<tr>
+<td><code>cancel_me</code>: <code>scancel</code></td>
+<td>Wrapper forwarded TERM; the program checkpointed and exited 0; exit fact has signal TERM; <code>CANCELLED by &lt;uid&gt;</code></td>
+<td>final, cancelled</td>
+</tr>
+<tr>
+<td><code>requeue_me</code>: <code>scontrol requeue</code></td>
+<td>r0: TERM forwarded, checkpoint, exit fact r0. r1 started 2 min later with <code>resuming</code> set, finished, and wrote its done fact at r1. Both runs are in <code>a1.log</code></td>
+<td>final, ok, restart 1</td>
+</tr>
+<tr>
+<td><code>slow</code>: 1-minute limit</td>
+<td>TERM arrived at 83 s (Slurm checks limits about every 30 s); checkpoint; exit fact with signal TERM; TIMEOUT</td>
+<td>final, timeout</td>
+</tr>
+<tr>
+<td><code>stubborn</code>: ignores TERM</td>
+<td>TERM forwarded and ignored; killed after KillWait; no exit fact</td>
+<td>final, timeout (from <code>sacct</code> alone)</td>
+</tr>
+<tr>
+<td><code>u</code>: <code>signal_before_end="60s"</code> on a 3-minute limit</td>
+<td>USR1 at 113 s; checkpoint; COMPLETED 0:0</td>
+<td>final, no_result (<code>timeout</code> since draft 4: the exit fact records USR1 and no done fact)</td>
+</tr>
+<tr>
+<td>Resubmit of the timeouts (draft 3's <code>retry={"timeout": {"time": "x3", "resume": True}}</code>)</td>
+<td>One array with <code>--time=00:03:00</code>; attempt 2 of both runs was marked <code>resuming</code>. <code>slow</code> finished with a done fact; <code>stubborn</code> timed out again</td>
+<td>ok (attempt 2); timeout (attempt 2)</td>
+</tr>
+<tr>
+<td>Group voided before <code>sbatch</code></td>
+<td>Job printed "was cancelled or belongs to another job; not running" and exited 0; no exit fact, no results folder</td>
+<td>new (attempt void)</td>
+</tr>
+<tr>
+<td><code>sbatch</code> but no bind (submitter "crashed")</td>
+<td>The job bound itself and ran</td>
+<td>final, ok</td>
+</tr>
+<tr>
+<td>Held job, no bind; refresh with delay 0</td>
+<td>Recovery found it by job name in <code>squeue</code> and bound it; after <code>scontrol release</code> the job accepted that bind and ran</td>
+<td>final, ok</td>
+</tr>
+<tr>
+<td>Manifest, no job; refresh with delay 0</td>
+<td>Recovery asked <code>squeue</code>/<code>sacct</code>, found nothing, voided the group</td>
+<td>new (attempt void)</td>
+</tr>
+</tbody>
+</table>
+<p>After the folds, planning new runs chose nothing. It listed the completed runs and pointed each failed run to <code>resubmit</code> with its cause. No warnings were raised.</p>
+<p>One problem outside slurmkit came up: a definitions file named <code>collections.py</code> in the working directory shadowed the standard library module, so <code>python3</code> failed while starting. Files are now named <code>sweeps.py</code>, and <code>doctor</code> or the loader should warn about such names.</p>
+<h3 id="run-5-commands-and-notifications-2026-11-20">Run 5: commands and notifications (2026-11-20)<a class="headerlink" href="#run-5-commands-and-notifications-2026-11-20" title="Permanent link">&para;</a></h3>
+<p>Run 5 used only the command line (code at <code>3645b87</code>), in a fresh project made by <code>slurmkit init</code>. The project had one <code>command</code> notification route. The route wrote each message to a file, together with the sending node and its HTTP status from <code>hooks.slack.com</code>. The sweep was one collection of 16 runs, and the check used 10 submissions:
+- <code>doctor --job</code>;
+- <code>submit</code>: 3 arrays and a finalizer;
+- <code>resubmit</code>: 3 arrays and a finalizer.</p>
+<p>A helper cancelled one task and requeued another 20 s after each started. Each row was checked against <code>sacct</code>, the logs, the results folders and the message files.</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Round 1</th>
+<th>Round 2 (<code>resubmit --cause timeout,oom,error,no_result</code>; <code>--status</code> since draft 4)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>doctor --job</code></td>
+<td>All checks ok, with the limits read from <code>scontrol</code>. The test job completed on a compute node in 5 s</td>
+<td></td>
+</tr>
+<tr>
+<td>9 grid runs</td>
+<td>COMPLETED; ok; metrics in <code>results</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>fail_a</code>, <code>fail_b</code>: exit 3</td>
+<td>FAILED 3:0; error; one <code>job_failed</code> message each, with the log tail</td>
+<td>Attempt 2: error again; a new message each</td>
+</tr>
+<tr>
+<td><code>nodone</code></td>
+<td>COMPLETED; no_result; no message (exit 0)</td>
+<td>Attempt 2: no_result again</td>
+</tr>
+<tr>
+<td><code>oom</code>: 900 MB under a 500M limit</td>
+<td>OUT_OF_MEMORY 0:125; oom, exit 137. A <code>job_failed</code> message was sent ("exit 137"). <code>logs</code> shows SLURM's "oom_kill event" line</td>
+<td>The retry rule gave <code>--mem=1500M</code>: COMPLETED; ok</td>
+</tr>
+<tr>
+<td><code>cancel_me</code>: <code>scancel</code></td>
+<td>TERM forwarded; checkpoint after 34 s; cancelled; no message</td>
+<td>Not resubmitted</td>
+</tr>
+<tr>
+<td><code>requeue_me</code>: <code>scontrol requeue</code></td>
+<td>r0 checkpoint; r1 <code>resuming</code>; ok, restart 1; no message</td>
+<td></td>
+</tr>
+<tr>
+<td><code>slow</code>: 1-minute limit</td>
+<td>TERM at 77 s; checkpoint; timeout; no message</td>
+<td>The retry rule gave <code>--time=00:03:00</code>. Attempt 2 started with <code>resuming</code> set and finished; ok</td>
+</tr>
+<tr>
+<td>Finalizer</td>
+<td>Waited for all 3 arrays, including the requeued task's rerun, and ran 1 s after the last task ended. It sent one summary: "10 ok, 6 not ok", the 6 failed runs and the resubmit command</td>
+<td>A second summary for the new attempts: "12 ok, 4 not ok"</td>
+</tr>
+</tbody>
+</table>
+<p>The compute nodes reached Slack (HTTP 302 from every sending node). A real Slack webhook was not used. <code>status</code>, <code>show</code>, <code>logs</code> and <code>results</code> (CSV) agreed with <code>sacct</code> for every run. <code>--cause</code> accepts a comma list and a space list. Run 5 used draft 3's <code>retry</code> rules and <code>job_failed</code> messages, which draft 4 removed (decisions 10 and 12).</p>
+<p>Small issues found, all fixed after the run (2026-11-22):
+1. A definition file that assigned its collection to a name other than <code>COLLECTION</code> failed with "defines neither COLLECTION nor COLLECTIONS". <strong>Fix:</strong> without either name, the file's one module-level <code>Collection</code> is used. With several, the error names the variables and asks for <code>COLLECTIONS</code> (section 4).
+2. <code>resubmit --dry-run</code> did not say which runs will resume. <strong>Fix:</strong> plans print "N marked resuming: …".
+3. The <code>job_failed</code> message for an OOM said only "exit 137". <strong>Fix:</strong> a status above 128 reads as its signal, e.g. "exit 137: killed by SIGKILL, often out of memory". The wrapper cannot see the cause itself. (Moot since draft 4: no <code>job_failed</code> messages; the summary uses SLURM's state, <code>oom</code>.)
+4. The results CSV put a param that only a later run has (<code>param.alloc_mb</code>) after the metric columns. <strong>Fix:</strong> columns are base fields, then every <code>param.*</code>, then every <code>metric.*</code>, in the CSV, the JSON and <code>frame()</code>.
+5. Failure causes were listed in different orders in <code>status</code> and in the final summary. <strong>Fix:</strong> both use one order, <code>fold.STATUS_ORDER</code>.</p>
+<h3 id="run-6-draft-4-2026-11-25">Run 6: draft 4 (2026-11-25)<a class="headerlink" href="#run-6-draft-4-2026-11-25" title="Permanent link">&para;</a></h3>
+<p>Run 6 checked the draft-4 changes on Misha (code at <code>7507a2a</code>, plus the fix below for round 3), in a fresh project with one <code>command</code> route that wrote each message to a file. Two collections: <code>s6</code> (7 runs, <code>signal_before_end="60s"</code>, <code>done</code> set) and <code>s6b</code> (3 runs, <code>max_parallel=1</code>). A helper requeued, cancelled and signalled tasks once they ran. 14 submissions in three rounds:
+- round 1: <code>submit</code> (4 arrays, 2 finalizers);
+- round 2: a script, <code>c.submit(oom, resources=lambda r: r.resources.scaled(mem=1.5))</code>, and <code>resubmit s6 --status timeout --resume --set time=00:04:00</code> (2 arrays, 2 finalizers);
+- round 3: the same script again, and <code>resubmit s6 --runs early_usr1</code> (2 arrays, 2 finalizers).</p>
+<p>Each row was checked against <code>sacct</code>, the facts, the logs, the results folders and the message files.</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Outcome</th>
+<th>Folded as</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ok1</code>, <code>ok2</code></td>
+<td>COMPLETED; done facts</td>
+<td>ok</td>
+</tr>
+<tr>
+<td><code>oom</code>: 900 MB</td>
+<td>500M: OUT_OF_MEMORY 0:125. Script: 750M (1.5 × the last attempt): OUT_OF_MEMORY again. Script again: 1125M: COMPLETED</td>
+<td>oom, oom, ok (attempt 3)</td>
+</tr>
+<tr>
+<td><code>usr1</code>: 2-minute limit, <code>signal_before_end="60s"</code></td>
+<td>USR1 at 54 s; checkpoint; exit 0; COMPLETED 0:0; exit fact with signal USR1, no done fact</td>
+<td><strong>timeout</strong> (the draft-4 rule; run 4 folded this as <code>no_result</code>). <code>resubmit --status timeout --resume --set time=00:04:00</code>: attempt 2 resumed and finished; ok</td>
+</tr>
+<tr>
+<td><code>requeue_me</code>: <code>scontrol requeue</code> 20 s in</td>
+<td>r0 checkpoint on TERM; r1 resuming; COMPLETED, restart 1</td>
+<td>ok, restart 1</td>
+</tr>
+<tr>
+<td><code>early_term</code>: <code>scancel</code> during a 45 s setup</td>
+<td>Wrapper did not start the command; exit fact 143 with signal TERM; CANCELLED</td>
+<td>cancelled</td>
+</tr>
+<tr>
+<td><code>early_usr1</code>: <code>scancel --signal=USR1 --batch</code> during a 45 s setup</td>
+<td>Round 1 (code at <code>7507a2a</code>): the USR1 was sent on as the command started, reached only the subshell before the program existed, and was lost; the program ran to the end: ok. <strong>Fix:</strong> the command starts with <code>SLURMKIT_STOP_REQUESTED=USR1</code> (section 6). Round 3: "stop already requested"; checkpoint at once; exit 0</td>
+<td>ok (round 1, wrong); timeout (round 3)</td>
+</tr>
+<tr>
+<td><code>s6b</code>: array cancelled while tasks 1–2 were pending</td>
+<td><code>sacct</code> printed one row <code>3976909_[1-2%1]</code>, expanded to both tasks</td>
+<td>cancelled ×3</td>
+</tr>
+<tr>
+<td>Finalizers</td>
+<td>One per submission; each started 1–17 s after its arrays ended (the round-1 one 1 s after the requeued rerun), and none had to wait for accounting, claimed its token and sent one message: 6 messages for 6 submissions. Summaries listed counts, failed runs, the <code>resubmit --status</code> command and "N run(s) of other submissions are still active" when another submission was running</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Also seen:
+- A signal that arrives during a setup line is acted on only when the line ends: <code>early_term</code>'s TERM came at 15 s into the 45 s <code>sleep</code> and was handled 28 s later, 2 s before <code>KillWait</code> would have ended it with SIGKILL and no exit fact. Section 6 now says setup lines should be short.
+- The results folder is per run, not per attempt, so after <code>early_usr1</code>'s timed-out attempt 2, <code>show</code> and <code>results</code> still listed the metrics written by attempt 1. <strong>Fix:</strong> metrics are shown only when the latest attempt wrote them (the file records its attempt, <code>_slurmkit.attempt</code>).</p>
+<h3 id="run-7-the-documentation-walkthrough-2026-11-28">Run 7: the documentation walkthrough (2026-11-28)<a class="headerlink" href="#run-7-the-documentation-walkthrough-2026-11-28" title="Permanent link">&para;</a></h3>
+<p>Run 7 followed <code>examples/demo_project/README.md</code> on Misha, in a fresh copy with slurmkit installed from the working tree into a venv: <code>init</code>, <code>doctor</code>, <code>run</code>, <code>submit</code> (array 4024916: 4 ok, 4 <code>NameError</code>), the fix, <code>resubmit --status failed</code> (array 4024949: 4 ok), <code>results</code>. Every status, exit code and metric matched <code>sacct</code> and the <code>final.json</code> files, and the Getting started page now shows this output. <code>doctor --job</code> crashed with a <code>TypeError</code>: the draft-4 change to <code>plan_new</code> had missed its call in <code>doctor.py</code>, and no test covered the job check. <strong>Fix:</strong> the call passes the project, and a test runs the job check with the local backend. After the fix, the test job (array 4025005) completed on a compute node and its log arrived. 3 submissions.</p>
+<h2 id="13-risks-and-open-questions">13. Risks and open questions<a class="headerlink" href="#13-risks-and-open-questions" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Submission limits.</strong> Misha allows 200 submissions per user per hour. Upstream Slurm's throttle counts an array once, and YCRC's plugin is probably the same (section 12). If it counted tasks, incremental <code>submit</code> would still finish a large sweep, slowly.</li>
+<li>If <code>link</code> is not exclusive on some filesystem, <code>mkdir</code> is the fallback claim (exclusive on every POSIX filesystem, including NFS).</li>
+<li>The finalizer is an extra job per <code>submit</code> call (only when a route is set).</li>
+<li>A run whose command ignores TERM loses up to <code>KillWait</code> of work on a time limit; <code>signal_before_end</code> is the documented fix.</li>
+<li>Known gaps, accepted for 1.0 (review of 2026-11-24, low severity):</li>
+<li>A finalizer killed between its claim and its send (e.g. its time limit) leaves a claim with no result: that summary is lost. <code>notify final NAME</code> resends by hand.</li>
+<li>When every group of a submission was uncertain (<code>sbatch</code> gave no definite answer), there is no array id to depend on, so no finalizer is submitted.</li>
+<li>A format-string command inserts param values as written; values with spaces or quotes need quoting in the template (or a list or callable command).</li>
+<li>The fold's handling of two rare orders: a setup exit fact from an old restart with no scheduler record, and an <code>obs</code> fact that hides an exit fact of a later restart until <code>sacct</code> reports that restart.</li>
+<li>A <code>done</code> file written at restart 0 by a job killed before the wrapper published its fact counts only if a later restart rewrites it.</li>
+</ul>
+<h2 id="14-decisions">14. Decisions<a class="headerlink" href="#14-decisions" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Question</th>
+<th>Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Where state and logs live</td>
+<td><code>.slurmkit/</code> in the checkout, with <code>state_dir</code> / <code>log_dir</code> overrides; <code>init</code> and <code>doctor</code> warn when the checkout is under <code>$HOME</code> (section 5)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Params → command-line flags</td>
+<td><code>flags="kebab"</code> by default, also <code>"as_is"</code> and <code>"hydra"</code>; <code>False</code>/<code>None</code> omitted; format string or callable for anything else (section 4)</td>
+</tr>
+<tr>
+<td>3</td>
+<td>COMPLETED without the <code>done</code> file</td>
+<td>Failed, cause <code>no_result</code>; the file counts only if this attempt created or changed it (section 4)</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Terminal output</td>
+<td>Plain text with ANSI colour, plus <code>--json</code>; no Rich</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Notification routes</td>
+<td>Slack, Discord, webhook and <code>command</code>; no email route, no AI callback (section 7)</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Dependencies</td>
+<td>None required; argparse, urllib, TOML config; Python ≥ 3.10 (<code>tomli</code> on 3.10); <code>pandas</code> optional (section 10)</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Branches and release</td>
+<td>0.2 is not released. 1.0 is built on a <code>slurmkit-1.0</code> branch from the 0.2 branch tip, replacing <code>src/slurmkit</code>; merged into <code>main</code> and tagged <code>v1.0.0</code> when done. Projects that use 0.1.x (<code>transformer-theories-survey-eval</code>) pin <code>slurmkit&lt;0.2</code> until they are ported</td>
+</tr>
+<tr>
+<td>8</td>
+<td>How a collection name finds its definition (2026-11-20)</td>
+<td>The definition file's path is recorded in every intent and manifest; a name resolves through the latest manifest; a path always works (section 9)</td>
+</tr>
+<tr>
+<td>9</td>
+<td>Where notification routes live (2026-11-20)</td>
+<td><code>[[notify.routes]]</code> in <code>~/.config/slurmkit/config.toml</code> and in the project config (added to the user's); <code>url</code> or <code>url_env</code> per route (section 7)</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Retry policy (2026-11-25)</td>
+<td>No <code>retry</code> table, multiplier strings (<code>mem="x1.5"</code>) or <code>max_attempts</code> in the definition. They could not see the previous attempt (repeated OOMs never got more memory), the log or the exit code. Instead, every attempt records its resources, and <code>slurmkit.load(...)</code> gives run views and <code>submit(runs, resources=..., resume=...)</code>; <code>resubmit</code> keeps simple selectors that combine (<code>--runs</code>, <code>--status</code>, <code>--changed</code>) and absolute <code>--set</code> (sections 6 and 9)</td>
+</tr>
+<tr>
+<td>11</td>
+<td>One status vocabulary (2026-11-25)</td>
+<td>One <code>status</code> word everywhere, plus the raw <code>slurm_state</code>; <code>--status</code> on <code>show</code> and <code>resubmit</code> (section 3)</td>
+</tr>
+<tr>
+<td>12</td>
+<td>Notifications (2026-11-25)</td>
+<td>One summary per submission from its finalizer, claimed once; no <code>job_failed</code> messages, no login-node sending mode, no re-chained finalizers (section 7)</td>
+</tr>
+<tr>
+<td>13</td>
+<td>Per-attempt params (2026-11-25)</td>
+<td>No: params come from the definition only; edit it and <code>resubmit --changed</code> (section 9)</td>
+</tr>
+<tr>
+<td>14</td>
+<td>Two files, one collection name (2026-11-25)</td>
+<td>Refused while the recorded file still exists and defines the name; otherwise a move (section 9). A USR1 stop without a <code>done</code> fact is <code>timeout</code>, and <code>signal_before_end</code> needs <code>done</code> (section 5). Also removed: <code>plan</code> (use <code>--dry-run</code>), <code>init</code> prompts, <code>Run.tags</code>, <code>Collection.description</code>, done-file skipping, TSV</td>
+</tr>
+</tbody>
+</table>
+<h2 id="15-delivery-plan">15. Delivery plan<a class="headerlink" href="#15-delivery-plan" title="Permanent link">&para;</a></h2>
+<ol>
+<li><strong>Core:</strong> <code>define</code>, <code>store</code>, <code>fold</code>, fake backend. <code>fold</code> tested with generated interleavings of claims, crashes and scheduler states; <code>store</code> with real processes racing on one folder.</li>
+<li><strong>Submission:</strong> rerunnable <code>submit</code>, recovery, the wrapper, the local backend and <code>slurmkit run</code>; end-to-end tests on the fake SLURM.</li>
+<li><strong>Commands and notifications:</strong> <code>status</code>, <code>show</code>, <code>logs</code>, <code>results</code>, <code>cancel</code>, <code>resubmit</code>, the finalizer, routes; then <code>doctor</code> from the probe scripts.</li>
+<li><strong>Misha check:</strong> a 20-task CPU sweep exercising timeout → resume, OOM → more memory, cancel, requeue, the finalizer and a test Slack webhook; results checked against <code>sacct</code>. Done as run 5 (section 12), except for a real Slack webhook.</li>
+<li><strong>Simplification</strong> (draft 4, 2026-11-25): the Python API, simple <code>resubmit</code>, one status word, one summary per submission. Checked on Misha as run 6 (section 12).</li>
+<li><strong>Pilot:</strong> port one <code>transformer-theories-survey-eval</code> sweep.</li>
+<li><strong>Release:</strong> docs, agent skill, showcase site, <code>v1.0.0</code>.</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../../api/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Python API">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Python API
+              </div>
+            </div>
+          </a>
+        
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/Awni00/slurmkit" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.expand", "navigation.top", "navigation.footer", "search.suggest", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
