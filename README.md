@@ -101,7 +101,7 @@ slurmkit resubmit lr-sweep --status failed           # a second attempt of the 4
 slurmkit results lr-sweep -o runs.csv                # params, status, metrics: one row per run
 ```
 
-Add a value to the grid and run `submit` again: only the new runs are submitted. [Getting started](docs/getting-started.md) walks through this example step by step.
+Add a value to the grid and run `submit` again: only the new runs are submitted. [Getting started](https://awni00.github.io/slurmkit/getting-started/) walks through this example step by step.
 
 ## Scripting retries
 
@@ -122,7 +122,7 @@ c.submit([r for r in c.runs if r.status == "timeout" and r.attempt < 4],
 c.frame()   # params, status and metrics as a pandas DataFrame
 ```
 
-See [Scripting](docs/scripting.md).
+See [Scripting](https://awni00.github.io/slurmkit/scripting/).
 
 ## Commands
 
@@ -145,19 +145,19 @@ See [Scripting](docs/scripting.md).
 
 ## For AI agents
 
-[`skills/slurmkit/`](skills/slurmkit/SKILL.md) is a skill for coding agents (Claude Code, Codex, …): writing a `collection.py` from an experiment script, triaging failures by status, resubmitting with a script, and guardrails for shared clusters. Install it with `npx skills add Awni00/slurmkit --skill slurmkit`, or copy the folder into your agent's skills folder.
+[`skills/slurmkit/`](https://github.com/Awni00/slurmkit/tree/main/skills/slurmkit) is a skill for coding agents (Claude Code, Codex, …): writing a `collection.py` from an experiment script, triaging failures by status, resubmitting with a script, and guardrails for shared clusters. Install it with `npx skills add Awni00/slurmkit --skill slurmkit`, or copy the folder into your agent's skills folder.
 
 ## Documentation
 
 [awni00.github.io/slurmkit](https://awni00.github.io/slurmkit/):
-[Getting started](docs/getting-started.md) ·
-[Defining a collection](docs/defining-collections.md) ·
-[Tracking and resubmitting](docs/tracking.md) ·
-[Scripting](docs/scripting.md) ·
-[Notifications](docs/notifications.md) ·
-[Configuration and clusters](docs/configuration.md) ·
-[CLI reference](docs/cli-reference.md) ·
-[Coming from 0.1](docs/coming-from-0.1.md)
+[Getting started](https://awni00.github.io/slurmkit/getting-started/) ·
+[Defining a collection](https://awni00.github.io/slurmkit/defining-collections/) ·
+[Tracking and resubmitting](https://awni00.github.io/slurmkit/tracking/) ·
+[Scripting](https://awni00.github.io/slurmkit/scripting/) ·
+[Notifications](https://awni00.github.io/slurmkit/notifications/) ·
+[Configuration and clusters](https://awni00.github.io/slurmkit/configuration/) ·
+[CLI reference](https://awni00.github.io/slurmkit/cli-reference/) ·
+[Coming from 0.1](https://awni00.github.io/slurmkit/coming-from-0.1/)
 
 ## Development
 
@@ -171,4 +171,4 @@ pytest
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](https://github.com/Awni00/slurmkit/blob/main/LICENSE).
